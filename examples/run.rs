@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
         profile,
         NonZeroU32::new(120).unwrap(),
         PathBuf::from(env::var_os("OPENSHELL_BIN").unwrap_or_else(|| "openshell".into())),
+        playlet::GatewayTarget::from_env()?,
     )?;
     let input = serde_json::from_reader(io::stdin().lock()).context("read JSON task input")?;
     let result = executor

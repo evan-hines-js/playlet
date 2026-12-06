@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         env::var_os("OPENSHELL_BIN")
             .unwrap_or_else(|| "openshell".into())
             .into(),
+        playlet::GatewayTarget::from_env()?,
     )?;
     println!("{}", echo_message(&executor, &request_id, &message).await?);
     Ok(())

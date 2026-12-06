@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 test "$1" = sandbox
+printf '%s %s %s\n' "$2" "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_WORKSPACE" >> targets
 case "$2" in
     create) test "$3" = --name
             test "${#4}" -le 19
@@ -10,7 +11,7 @@ case "$2" in
             printf '%s\n' "$@" > create-argv
             cp "$6" policy.json
             printf '%s\n' "$4" > name
-            case " $* " in *" -- /playlet-task "*) cat > input; if test -f image.sh; then /bin/sh image.sh; else printf '%s\n' 'PLAYLET_RESULT {"status":"success","outputs":{"answer":"Test reply"}}'; fi;; esac ;;
+            case " $* " in *" -- /playlet-task "*) cat > input; if test -f image.sh; then /bin/sh image.sh "$(tail -1 create-argv)"; else printf '%s\n' 'PLAYLET_RESULT {"status":"success","outputs":{"answer":"Test reply"}}'; fi;; esac ;;
     exec) test "$3" = --name && test "$4" = "$(cat name)"
           printf '%s\n' "$@" > argv
           cat > input ;;

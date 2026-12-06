@@ -11,6 +11,7 @@ anyhow = "1"
 base64 = "0.22"
 command-fds = "0.3"
 libc = "0.2"
+nix = { version = "0.31", features = ["signal", "process"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "process", "net", "io-util", "time"] }
 

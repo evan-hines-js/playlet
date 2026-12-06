@@ -13,7 +13,7 @@ members = ["examples/app", "guest"]
 
 [features]
 default = ["executor"]
-executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
+executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:url", "dep:thiserror"]
 
 [dependencies]
 base64 = "0.22"
@@ -25,6 +25,7 @@ openshell-policy-schema = { optional = true, git = "https://github.com/NVIDIA/Op
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "io-util", "sync"], optional = true }
+url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]

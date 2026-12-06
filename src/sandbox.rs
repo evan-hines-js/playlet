@@ -1,10 +1,10 @@
 //! OpenShell is the only execution backend. Only the admitted profile can construct argv.
 use crate::RunError as Fault;
-use crate::protocol;
 use crate::{
     ExecutionOutput, Outputs, Report,
     policy::{DirectSource, Launch, LaunchSource, OutputFormat},
 };
+use crate::{deadline::Deadline, protocol};
 use anyhow::{Context, Result, ensure};
 
 use std::{
@@ -19,7 +19,10 @@ use tokio::{
 };
 
 #[derive(Clone)]
-pub(crate) struct OpenShell(pub PathBuf);
+pub(crate) struct OpenShell {
+    pub binary: PathBuf,
+    pub target: crate::GatewayTarget,
+}
 
 fn result(format: OutputFormat, bytes: Vec<u8>) -> Result<Report> {
     match format {
@@ -31,10 +34,24 @@ fn result(format: OutputFormat, bytes: Vec<u8>) -> Result<Report> {
     }
 }
 
+fn bounded_command(cmd: &mut Command, deadline: Deadline) -> &mut Command {
+    cmd.args([
+        "/bin/sh",
+        "-c",
+        include_str!("direct-deadline.sh"),
+        "playlet",
+    ])
+    .arg(deadline.unix_ms.to_string())
+}
+
 impl OpenShell {
     fn command(&self, operation: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
+        let mut cmd = Command::new(&self.binary);
         cmd.kill_on_drop(true)
+            .env_remove("OPENSHELL_GATEWAY")
+            .env_remove("OPENSHELL_GATEWAY_INSECURE")
+            .env("OPENSHELL_GATEWAY_ENDPOINT", self.target.endpoint())
+            .env("OPENSHELL_WORKSPACE", self.target.workspace())
             .args(["sandbox", operation])
             .stdin(Stdio::null())
             .stderr(Stdio::null());
@@ -46,7 +63,7 @@ impl OpenShell {
         name: &str,
         policy: &Path,
         launch: &Launch,
-        seconds: u32,
+        deadline: Deadline,
         source: &str,
     ) -> Command {
         let conf = &launch.settings;
@@ -58,7 +75,7 @@ impl OpenShell {
         ]);
         cmd.arg(source);
         if let Some(t) = conf.provision_timeout_seconds {
-            cmd.arg(format!("--timeout={}", t.get().min(seconds)));
+            cmd.arg(format!("--timeout={}", t.get().min(deadline.seconds)));
         }
         match conf.create_retry_seconds {
             Some(0) => {
@@ -101,16 +118,11 @@ impl OpenShell {
             // workload filesystem even when --no-login-shell is requested.
             cmd.arg("--")
                 .arg(&launch.entry.program)
-                .args(&launch.entry.args)
+                .arg(deadline.unix_ms.to_string())
                 .stderr(Stdio::inherit());
         } else {
-            cmd.args([
-                "--detach",
-                "--no-keep",
-                "--",
-                "/bin/sleep",
-                &seconds.to_string(),
-            ]);
+            cmd.args(["--detach", "--no-keep", "--"]);
+            bounded_command(&mut cmd, deadline).args(["/bin/sleep", "infinity"]);
         }
         cmd.stdout(Stdio::null());
         cmd
@@ -121,7 +133,7 @@ impl OpenShell {
         name: &str,
         launch: Launch,
         body: Vec<u8>,
-        seconds: u32,
+        deadline: Deadline,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ExecutionOutput, Fault> {
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
@@ -137,7 +149,7 @@ impl OpenShell {
                     .await
                     .map_err(Fault::Provision)?;
                 let source = format!("--from={}", archive.display());
-                let create = self.create(name, &policy, &launch, seconds, &source);
+                let create = self.create(name, &policy, &launch, deadline, &source);
                 progress("Starting sandbox");
                 return image_exchange(create, body, *capture, progress).await;
             }
@@ -149,7 +161,7 @@ impl OpenShell {
                         format!("--from=/usr/local/share/playlet/{file}")
                     }
                 };
-                self.create(name, &policy, &launch, seconds, &flag)
+                self.create(name, &policy, &launch, deadline, &flag)
             }
         };
         let status = create
@@ -168,11 +180,12 @@ impl OpenShell {
             "--no-login-shell",
             "--no-tty",
             "--timeout",
-            &seconds.to_string(),
+            &deadline.seconds.to_string(),
             "--",
-        ])
-        .arg(&launch.entry.program)
-        .args(&launch.entry.args);
+        ]);
+        bounded_command(&mut cmd, deadline)
+            .arg(&launch.entry.program)
+            .args(&launch.entry.args);
         let (notify, limit) = match launch.entry.output {
             OutputFormat::Text => (None, 1 << 20),
             OutputFormat::Report => (Some(progress), 9 << 20),
@@ -185,9 +198,13 @@ impl OpenShell {
     }
 
     /// A successful CLI exit acknowledges that OpenShell owns deletion, including pending cleanup.
-    pub async fn request_deletion(&self, name: &str) -> Result<()> {
+    pub async fn request_deletion(&self, sandbox: &crate::SandboxId) -> Result<()> {
+        ensure!(
+            sandbox.target() == &self.target,
+            "sandbox belongs to a different gateway or workspace"
+        );
         let mut delete = self.command("delete");
-        delete.arg(name).stdout(Stdio::null());
+        delete.arg(sandbox.as_str()).stdout(Stdio::null());
         let status = tokio::time::timeout(Duration::from_secs(30), delete.status())
             .await
             .context("OpenShell delete timed out")?

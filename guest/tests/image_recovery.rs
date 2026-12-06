@@ -62,6 +62,7 @@ async fn exercise_recovery(root: &Path) {
         "demo".into(),
         NonZeroU32::new(5).unwrap(),
         root.join("openshell"),
+        playlet::GatewayTarget::new("https://gateway.local", "default").unwrap(),
     )
     .unwrap();
     let unbound = executor
@@ -153,7 +154,7 @@ async fn exercise_recovery(root: &Path) {
     executor.request_deletion(&saved).await.unwrap();
     fs::write(
         root.join("image.sh"),
-        r#"exec "$PLAYLET_NATIVE_GUEST" < input"#,
+        r#"exec "$PLAYLET_NATIVE_GUEST" "$1" < input"#,
     )
     .unwrap();
     for (variables, expected) in [

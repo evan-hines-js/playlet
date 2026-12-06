@@ -1,7 +1,7 @@
 use crate::CheckpointArchive;
 use crate::{Attempt, Report, SandboxId, policy::Governance, sandbox::OpenShell};
 use anyhow::{Result, ensure};
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
 /// A refused task has not been dispatched. An unconfirmed outcome needs reconciliation before retry.
@@ -128,6 +128,7 @@ impl Executor {
         profile: String,
         timeout: NonZeroU32,
         openshell: PathBuf,
+        target: crate::GatewayTarget,
     ) -> Result<Self> {
         ensure!(governance.has_worker(&profile), "unknown worker profile");
         Ok(Self {
@@ -135,12 +136,15 @@ impl Executor {
             profile,
             constraints: Default::default(),
             timeout,
-            gateway: OpenShell(openshell),
+            gateway: OpenShell {
+                binary: openshell,
+                target,
+            },
         })
     }
 
-    pub fn policy_assignments(&self) -> Result<serde_json::Value> {
-        self.governance.assignments(&self.profile)
+    pub fn policy_assignments(&self) -> Result<crate::policy::Admission> {
+        self.governance.admit(&self.profile)
     }
 
     pub fn profile(&self) -> &str {
@@ -156,36 +160,13 @@ impl Executor {
     pub fn attempt(&self) -> Attempt<'_> {
         Attempt {
             executor: self,
-            id: SandboxId::allocate(),
+            id: SandboxId::allocate(self.gateway.target.clone()),
         }
     }
 
     /// Retry a deletion against the same gateway and workspace as the attempt.
     pub async fn request_deletion(&self, sandbox: &SandboxId) -> Result<()> {
-        self.gateway.request_deletion(sandbox.as_str()).await
-    }
-
-    fn execution_window(&self, policy_expiry: Option<i64>) -> Result<Duration, ExecutionError> {
-        let timeout = Duration::from_secs(self.timeout.get().into());
-        let Some(end) = self
-            .constraints
-            .expires_at
-            .into_iter()
-            .chain(policy_expiry)
-            .min()
-        else {
-            return Ok(timeout);
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| ExecutionError::Refused(e.into()))?;
-        let remaining = Duration::from_secs(end.try_into().unwrap_or(0)).saturating_sub(now);
-        if remaining.is_zero() {
-            return Err(ExecutionError::Refused(anyhow::anyhow!(
-                "admission expired"
-            )));
-        }
-        Ok(timeout.min(remaining))
+        self.gateway.request_deletion(sandbox).await
     }
 
     pub(crate) async fn run(
@@ -203,24 +184,29 @@ impl Executor {
         let body = invocation
             .encode(task_id)
             .map_err(ExecutionError::Refused)?;
-        let window = self.execution_window(launch.expires_at)?;
-        let deadline = tokio::time::Instant::now() + window;
-        let seconds = window.as_secs_f64().ceil() as u32;
+        let expiry = self
+            .constraints
+            .expires_at
+            .into_iter()
+            .chain(launch.expires_at)
+            .min();
+        let deadline = crate::deadline::Deadline::new(self.timeout, expiry)
+            .map_err(ExecutionError::Refused)?;
         let progress = observe(progress);
         let task_id = task_id.to_owned();
         let gateway = self.gateway.clone();
         // The sandbox owner survives cancellation of the caller until it has requested deletion.
         let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let execution = gateway.execute(name.as_str(), launch, body, seconds, &progress);
+            let execution = gateway.execute(name.as_str(), launch, body, deadline, &progress);
             let outcome = tokio::select! {
                 _ = tx.closed() => Err(RunError::Unconfirmed(anyhow::anyhow!("caller cancelled"))),
-                result = tokio::time::timeout_at(deadline, execution) => result.unwrap_or_else(|_| {
-                    Err(RunError::Unconfirmed(anyhow::anyhow!("reached {seconds}s deadline")))
+                result = tokio::time::timeout_at(deadline.host, execution) => result.unwrap_or_else(|_| {
+                    Err(RunError::Unconfirmed(anyhow::anyhow!("reached execution deadline")))
                 }),
             };
             progress("Releasing sandbox");
-            let cleanup = gateway.request_deletion(name.as_str()).await;
+            let cleanup = gateway.request_deletion(&name).await;
             let outcome = outcome.map_err(|e| match e {
                 RunError::Unconfirmed(e) => {
                     RunError::Unconfirmed(e.context(format!("task {task_id}, sandbox {name}")))

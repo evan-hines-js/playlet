@@ -140,31 +140,61 @@ pub enum Disposition {
 }
 
 /// Evidence of a successful admission. Only the policy evaluator constructs it.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct Admission {
+    #[serde(flatten)]
+    receipt: Receipt,
+    #[serde(skip)]
     labels: Labels,
-    sandbox: Sandbox,
+    #[serde(skip)]
+    programs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Receipt {
+    profile: String,
     decisions: BTreeMap<String, Disposition>,
     expires_at: Option<i64>,
 }
 
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.receipt.fmt(f)
+    }
+}
+
+struct Evaluated {
+    receipt: Receipt,
+    labels: Labels,
+    sandbox: Sandbox,
+}
+
 impl Admission {
-    /// Service and executable names visible to workflow authors after admission.
-    pub fn programs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.sandbox
-            .tasks
-            .iter()
-            .map(|(name, entry)| (name.as_str(), entry.program.as_str()))
+    pub fn profile(&self) -> &str {
+        &self.receipt.profile
+    }
+
+    pub fn expires_at(&self) -> Option<i64> {
+        self.receipt.expires_at
+    }
+
+    pub fn disposition(&self, policy: &str) -> Option<Disposition> {
+        self.receipt.decisions.get(policy).copied()
     }
 
     pub fn labels(&self) -> &Labels {
         &self.labels
     }
 
-    pub fn disposition(&self, policy: &str) -> Option<Disposition> {
-        self.decisions.get(policy).copied()
+    /// Admitted service names and executable paths for trusted discovery clients.
+    pub fn programs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.programs
+            .iter()
+            .map(|(name, program)| (name.as_str(), program.as_str()))
     }
+}
 
+impl Evaluated {
     fn into_launch(mut self, service: &str, capture: Option<bool>) -> Result<Launch> {
         let entry = self
             .sandbox
@@ -189,7 +219,7 @@ impl Admission {
         Ok(Launch {
             labels: self.labels,
             settings: self.sandbox.settings,
-            expires_at: self.expires_at,
+            expires_at: self.receipt.expires_at,
             source,
             entry,
         })
@@ -477,30 +507,22 @@ impl Governance {
         self.0.workers.contains_key(id)
     }
 
-    /// Public assignment metadata. Launch settings can contain operator credentials.
-    pub fn assignments(&self, id: &str) -> Result<Value> {
-        let admission = self.admit(id)?;
-        let rules: Vec<_> = admission
-            .decisions
-            .iter()
-            .map(|(name, disposition)| {
-                let rule = &self.0.policies[name];
-                serde_json::json!({"name": name, "selector": rule.selector,
-                "fields":rule.requires.keys().collect::<Vec<_>>(),
-                "enforced": *disposition == Disposition::Enforced})
-            })
-            .collect();
-        Ok(
-            serde_json::json!({"profile":id,"labels":admission.labels,"rules":rules,"policy":admission.sandbox.settings.policy}),
-        )
-    }
-
     pub fn admit(&self, id: &str) -> Result<Admission> {
         self.admit_at(id, unix_seconds()?)
     }
 
     pub fn admit_at(&self, id: &str, now: i64) -> Result<Admission> {
-        self.evaluate(id, now, None, &Default::default())
+        let evaluated = self.evaluate(id, now, None, &Default::default())?;
+        Ok(Admission {
+            receipt: evaluated.receipt,
+            labels: evaluated.labels,
+            programs: evaluated
+                .sandbox
+                .tasks
+                .into_iter()
+                .map(|(name, entry)| (name, entry.program))
+                .collect(),
+        })
     }
 
     fn evaluate(
@@ -509,7 +531,7 @@ impl Governance {
         now: i64,
         invocation: Option<&crate::Invocation<'_>>,
         constraints: &crate::constraints::Constraints,
-    ) -> Result<Admission> {
+    ) -> Result<Evaluated> {
         let agent = self
             .0
             .workers
@@ -576,11 +598,14 @@ impl Governance {
         enforce(&agent.additional, &spec, "worker policy")?;
         let sandbox: Sandbox = serde_json::from_value(spec)?;
         sandbox.validate()?;
-        Ok(Admission {
+        Ok(Evaluated {
+            receipt: Receipt {
+                profile: id.to_owned(),
+                decisions,
+                expires_at,
+            },
             labels: agent.labels.clone(),
             sandbox,
-            decisions,
-            expires_at,
         })
     }
 }
@@ -598,8 +623,8 @@ mod tests {
         })).unwrap()
     }
 
-    fn admit(spec: &Specification, id: &str, now: i64) -> Result<Admission> {
-        Governance::try_from(spec.clone())?.admit_at(id, now)
+    fn admit(spec: &Specification, id: &str, now: i64) -> Result<Evaluated> {
+        Governance::try_from(spec.clone())?.evaluate(id, now, None, &Default::default())
     }
 
     fn network(mask: u8) -> Value {
@@ -638,7 +663,7 @@ mod tests {
                     admission.sandbox.settings.policy["network_policies"],
                     network(intersection)
                 );
-                assert_eq!(admission.expires_at, (now < 10).then_some(10));
+                assert_eq!(admission.receipt.expires_at, (now < 10).then_some(10));
             }
         }
     }
@@ -696,7 +721,7 @@ mod tests {
             .unwrap();
         assert!(
             scoped
-                .admit_at("a", 1)
+                .evaluate("a", 1, None, &Default::default())
                 .unwrap()
                 .sandbox
                 .settings
@@ -709,7 +734,11 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            base.admit_at("a", 1).unwrap().sandbox.settings.providers,
+            base.evaluate("a", 1, None, &Default::default())
+                .unwrap()
+                .sandbox
+                .settings
+                .providers,
             ["forge"]
         );
     }
@@ -833,10 +862,19 @@ mod tests {
         );
         let prod = admit(&spec, "a", 0).unwrap();
         let dev = admit(&spec, "b", 0).unwrap();
-        assert_eq!(prod.disposition("baseline"), Some(Disposition::Enforced));
-        assert_eq!(dev.disposition("baseline"), Some(Disposition::Enforced));
-        assert_eq!(prod.disposition("protected"), Some(Disposition::Enforced));
-        assert_eq!(dev.disposition("protected"), None);
+        assert_eq!(
+            prod.receipt.decisions.get("baseline").copied(),
+            Some(Disposition::Enforced)
+        );
+        assert_eq!(
+            dev.receipt.decisions.get("baseline").copied(),
+            Some(Disposition::Enforced)
+        );
+        assert_eq!(
+            prod.receipt.decisions.get("protected").copied(),
+            Some(Disposition::Enforced)
+        );
+        assert_eq!(dev.receipt.decisions.get("protected").copied(), None);
         spec.policies
             .get_mut("protected")
             .unwrap()
@@ -874,10 +912,15 @@ mod tests {
             reason: "migration".into(),
         });
         assert_eq!(
-            admit(&g, "a", 9).unwrap().disposition("protected"),
+            admit(&g, "a", 9)
+                .unwrap()
+                .receipt
+                .decisions
+                .get("protected")
+                .copied(),
             Some(Disposition::Excepted)
         );
-        assert_eq!(admit(&g, "a", 9).unwrap().expires_at, Some(10));
+        assert_eq!(admit(&g, "a", 9).unwrap().receipt.expires_at, Some(10));
         assert!(admit(&g, "b", 9).is_err());
         assert!(admit(&g, "a", 10).is_err());
         g.policies

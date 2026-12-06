@@ -85,7 +85,7 @@ for ((i=0; i<100; i++)); do
 done
 [[ -n $port ]] || { cat "$work/forward" >&2; exit 1; }
 "$cli" gateway add --local --name "$cluster" "https://127.0.0.1:$port"
-export OPENSHELL_GATEWAY="$cluster" OPENSHELL_BIN="$cli"
+export OPENSHELL_GATEWAY_ENDPOINT="https://127.0.0.1:$port" OPENSHELL_BIN="$cli"
 
 # Record the collection revision so short-lived pods are observable after exec and delete.
 pods=/api/v1/namespaces/openshell/pods
@@ -109,9 +109,37 @@ for ((i=0; i<90; i++)); do
         -l "openshell.ai/sandbox-id=$sandbox" -o name)
     if [[ -z $workloads && -z $resources ]]; then
         echo "Verified echo and Kubernetes cleanup for sandbox $sandbox"
-        exit 0
+        break
     fi
     sleep 1
 done
-echo "Sandbox resources still present: $workloads $resources" >&2
-exit 1
+[[ -z $workloads && -z $resources ]] || { echo "Sandbox resources still present: $workloads $resources" >&2; exit 1; }
+
+# A different URL per request lets the origin corroborate the sandbox observation.
+kubectl -n openshell create deployment playlet-probe --image=busybox:1.37.0 -- \
+    sh -ec 'mkdir -p /www/cgi-bin
+        printf "%s\n" "$1" >/tmp/marker
+        printf "%s\n" "$2" >/www/cgi-bin/probe
+        chmod 755 /www/cgi-bin/probe
+        exec httpd -f -p 8080 -h /www' sh "$cluster" '#!/bin/sh
+echo "$QUERY_STRING" >>/tmp/requests
+printf "Content-Type: text/plain\r\nContent-Length: %s\r\n\r\n" "$(wc -c </tmp/marker)"
+cat /tmp/marker'
+kubectl -n openshell expose deployment playlet-probe --port=80 --target-port=8080
+kubectl -n openshell rollout status deployment/playlet-probe --timeout=120s
+host=playlet-probe.openshell.svc.cluster.local
+ip=$(kubectl -n openshell get svc playlet-probe -o jsonpath='{.spec.clusterIP}')
+for phase in before denied after; do
+    jq --rawfile probe tests/fixtures/network-probe.bash --arg host "$host" --arg ip "$ip" --arg phase "$phase" '
+      .workers.demo.sandbox |= (.tasks = {probe:{program:"/bin/bash",args:["-c",$probe,"probe",$host,$phase],output:"text"}}
+        | .policy.network_policies = (if $phase == "denied" then {} else
+          {probe:{endpoints:[{host:$host,port:80,protocol:"rest",access:"full",allowed_ips:[($ip+"/32")]}],
+                  binaries:[{path:"/usr/bin/bash"}]}} end))' examples/echo.json >"$work/probe.json"
+    report=$(cargo run --quiet --locked --example run -- "$work/probe.json" demo probe "$phase" <<< '{}')
+    result=$(jq -er 'select(.status == "success") | .outputs.result' <<<"$report")
+    if [[ $phase == denied ]]; then expected=blocked; else expected=$cluster; fi
+    [[ $result == "$expected" ]] || { echo "$phase probe got '$result', expected '$expected'" >&2; exit 1; }
+done
+observed=$(kubectl -n openshell exec deployment/playlet-probe -- cat /tmp/requests)
+[[ $observed == $'before\nafter' ]] || { echo "Unexpected requests at the origin: $observed" >&2; exit 1; }
+echo "Verified allow, deny and restored access to $host"

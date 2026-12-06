@@ -25,7 +25,14 @@ fn fixture_with(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Execu
         .unwrap()
         .for_worker("demo")
         .unwrap();
-    let executor = Executor::new(policy, "demo".into(), NonZeroU32::new(10).unwrap(), cli).unwrap();
+    let executor = Executor::new(
+        policy,
+        "demo".into(),
+        NonZeroU32::new(10).unwrap(),
+        cli,
+        playlet::GatewayTarget::new("https://gateway.local", "default").unwrap(),
+    )
+    .unwrap();
     (dir, executor)
 }
 
@@ -100,7 +107,10 @@ async fn gateway_receives_the_narrowed_policy_and_operator_command() {
         .skip_while(|arg| *arg != "--")
         .skip(1)
         .collect::<Vec<_>>();
-    assert_eq!(command, ["/bin/cat", "--file", "job input"]);
+    assert!(command.ends_with(&["/bin/cat", "--file", "job input"]));
+    let deadline = command[command.len() - 4];
+    assert!(deadline.parse::<u64>().is_ok());
+    assert!(create.lines().any(|arg| arg == deadline));
     let body: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
     assert_eq!(body["input"], caller);
 }
@@ -160,10 +170,83 @@ async fn panicking_observer_does_not_lose_the_result_or_cleanup() {
 }
 
 #[test]
-fn only_generated_sandbox_name_format_is_accepted_for_cleanup() {
-    for value in ["--all", "another-sandbox", "pl-1234", "pl-zzzzzzzzzzzzzzzz"] {
-        assert!(serde_json::from_value::<playlet::SandboxId>(json!(value)).is_err());
+fn registered_gateway_endpoint_preserves_credential_lookup_and_rejects_ambiguous_scope() {
+    use playlet::GatewayTarget;
+    let scoped = GatewayTarget::new("https://gateway.local:443/team/", "team-a").unwrap();
+    assert_eq!(scoped.endpoint(), "https://gateway.local:443/team");
+    for endpoint in [
+        "",
+        "gateway-alias",
+        "https://user:pass@gw",
+        "https://gw/?token=secret",
+        "https://gw/#fragment",
+    ] {
+        assert!(GatewayTarget::new(endpoint, "default").is_err());
     }
+    for workspace in ["", "a--b", "team/a", "-a", "a-"] {
+        assert!(GatewayTarget::new(scoped.endpoint(), workspace).is_err());
+    }
+}
+
+#[tokio::test]
+async fn recovery_address_binds_every_gateway_call_and_refuses_foreign_targets() {
+    let (dir, executor) = fixture();
+    let attempt = executor.attempt();
+    let receipt = serde_json::to_value(attempt.sandbox_id()).unwrap();
+    attempt
+        .execute("echo", "bound", Invocation::Service(&json!({})), |_| {})
+        .await
+        .unwrap();
+    for (field, value) in [
+        ("endpoint", "https://elsewhere.local"),
+        ("workspace", "other"),
+    ] {
+        let mut foreign = receipt.clone();
+        foreign["target"][field] = json!(value);
+        assert!(
+            executor
+                .request_deletion(&serde_json::from_value(foreign).unwrap())
+                .await
+                .is_err()
+        );
+    }
+    for name in ["--all", "another-sandbox", "pl-1234", "pl-zzzzzzzzzzzzzzzz"] {
+        let mut bad = receipt.clone();
+        bad["name"] = json!(name);
+        assert!(serde_json::from_value::<playlet::SandboxId>(bad).is_err());
+    }
+    executor
+        .request_deletion(&serde_json::from_value(receipt).unwrap())
+        .await
+        .unwrap();
+    let targets = fs::read_to_string(dir.path().join("targets")).unwrap();
+    let expected = ["create", "exec", "delete", "delete"]
+        .map(|op| format!("{op} https://gateway.local default"));
+    assert_eq!(targets.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn admission_receipt_contains_only_public_evidence() {
+    let (_dir, executor) = fixture_with(|spec| {
+        spec["workers"]["demo"]["labels"]["team"] = json!("private-marker");
+        let sandbox = &mut spec["workers"]["demo"]["sandbox"];
+        sandbox["environment"] = json!({"TOKEN":"private-marker"});
+        sandbox["tasks"]["echo"]["args"] = json!(["private-marker"]);
+        sandbox["driver_config"] = json!({"key":"private-marker"});
+        sandbox["policy"]["network_policies"] = json!({"private-marker":{}});
+    });
+    let receipt = executor.policy_assignments().unwrap();
+    assert_eq!(receipt.labels()["team"], "private-marker");
+    assert!(
+        receipt
+            .programs()
+            .any(|entry| entry == ("echo", "/bin/cat"))
+    );
+    assert!(!format!("{receipt:?}").contains("private-marker"));
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap(),
+        json!({"profile":"demo","decisions":{},"expires_at":null})
+    );
 }
 
 #[tokio::test]

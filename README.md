@@ -23,6 +23,8 @@ OPENSHELL_GATEWAY=playlet-vm make check-vm
 Install the Rust toolchain in `rust-toolchain.toml` and configure the OpenShell CLI to reach your gateway. The example runs `/bin/cat` from a digest-pinned Ubuntu image with an empty network policy. Your gateway needs access to that image. To use an existing gateway template instead, set `source` to `{"template":"your-template"}` in `examples/echo.json`.
 
 ```sh
+export OPENSHELL_GATEWAY_ENDPOINT=https://gateway.example.com
+export OPENSHELL_WORKSPACE=default
 printf '%s\n' '{"message":"hello"}' | cargo run --locked --example run -- examples/echo.json demo echo task-1
 ```
 
@@ -40,7 +42,7 @@ The app prints `Hello from my app` on stdout. Sandbox lifecycle events go to std
 
 Reuse the executor across requests. A cancelled or timed-out request may already have produced external effects. Reconcile uncertain outcomes by task ID before retrying.
 
-For recovery after a host restart, call `Executor::attempt()` and persist its `sandbox_id()` with the task ID, gateway and OpenShell workspace before calling `Attempt::execute`. If the host loses the reply, it can deserialize the `SandboxId` and call `Executor::request_deletion` against the same gateway and workspace. A successful deletion request hands cleanup to OpenShell. The host still owns reconciliation of the workload’s external effects.
+For recovery after a host restart, call `Executor::attempt()` and persist its `sandbox_id()` with the task ID before calling `Attempt::execute`. If the host loses the reply, it can deserialize the `SandboxId` and call `Executor::request_deletion` against the same gateway and workspace. The serialized handle includes both. The executor checks them before issuing a deletion request. A successful deletion request hands cleanup to OpenShell. The host still owns reconciliation of the workload’s external effects.
 
 `ExecutionError::Cleanup` carries the sandbox ID and the original execution outcome. If the script finished and the gateway lost the deletion reply, the host can recover the validated report and any checkpoint, then retry deletion independently. Progress callbacks run on a separate worker in delivery order. A slow observer can miss updates when the 64-message queue fills, and callbacks can finish after the invocation returns.
 
@@ -91,6 +93,12 @@ Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installat
 
 One invocation runs one admitted service. An agent such as Claude Code or OpenCode can be that service. The trusted host owns the conversation, task identity, retry decisions and durable workspace storage. Playlet owns admission, sandbox execution, bounded progress and output, the terminal report and the deletion request.
 
+The admission receipt contains the worker profile, rule decisions and their earliest expiry. Operator launch settings stay inside the evaluator.
+
+Playlet computes an absolute UTC cutoff from the host timeout, invocation constraints and policy waiver expiry. Direct service images need GNU `/bin/date`, `/usr/bin/timeout`, `/bin/sleep` and `/bin/sh`. The service and its sandbox keepalive use that same cutoff. The image launcher arms its own process-group watchdog before waiting for input, including in images without a shell. Host and worker clocks must be synchronized. Process-group deadlines cover cooperating workloads. A process that leaves the group or interferes with its watchdog requires an isolation-boundary deadline. OpenShell v0.1.11 does not provide a portable deadline for reclaiming every sandbox resource after loss of the gateway.
+
+For Kubernetes deployments, set a maximum lifetime on the resource that owns the sandbox. The Agent Sandbox v1.0.3 controller used in the kind test supports an absolute `spec.shutdownTime` and `spec.shutdownPolicy: Delete`. An operator can set these during admission. A Pod's `activeDeadlineSeconds` independently bounds time on the node. A deadline on the calling workflow only bounds the caller. These deployment controls are configured outside the SDK. [Agent Sandbox v1.0.3 schema](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox.yaml) · [Kubernetes PodSpec](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#PodSpec)
+
 For an image invocation, pass an optional `&CheckpointArchive` in `Workspace::restore` and set `Workspace::capture` to request a replacement. Archives accept 1 byte through 20 MiB. The guest makes restored bytes available at `/tmp/playlet-restore.tgz` and reads a requested replacement from `/tmp/playlet-checkpoint.tgz`. The host can use `ExecutionOutput::checkpoint` from a completed invocation or from the outcome in a cleanup error. A default workspace starts fresh. Playlet stores no task or checkpoint records.
 
 A job that needs a second image, such as a web server alongside a test runner, needs independently managed workloads and explicit network and volume sharing. The pinned OpenShell VM driver boots a microVM for each sandbox. Launching two sandboxes gives them separate instances of localhost. A shared-VM implementation would need backend support for multiple workload filesystems and policy enforcement within that VM. [OpenShell VM driver](runtime/openshell/crates/openshell-driver-vm/README.md)
@@ -101,7 +109,7 @@ If Kubernetes becomes a caller, its CRI v1 runtime and image services belong in 
 
 Run `make check` to build the static guest, check formatting, lint the workspace and run the Rust and Go tests. The admission simulation enumerates pairs of network restrictions on either side of waiver expiry and compares full and worker-scoped governance against the same expected outcome. The gateway simulation exercises the public SDK with the native guest and injects malformed output and lost deletion acknowledgements. Use `make check-vm` with a configured OpenShell gateway for a live VM run.
 
-Run `make check-kind` for the Kubernetes end-to-end test. It creates a disposable kind cluster, installs the pinned OpenShell gateway and Agent Sandbox controller, runs the public SDK echo example, checks the returned task ID and JSON, and verifies that Kubernetes removes the workload pod and Sandbox resources before tearing down the cluster.
+Run `make check-kind` for the Kubernetes end-to-end test. It creates a disposable kind cluster, installs the pinned OpenShell gateway and Agent Sandbox controller, runs the public SDK echo example, checks the returned task ID and JSON, and verifies that Kubernetes removes the workload pod and Sandbox resources before tearing down the cluster. The same test runs an HTTP probe against a cluster-local service under an allow policy, an empty network policy, and the allow policy again.
 
 The target prints `SKIP` when Lima is unavailable or has no running Docker instance. To configure one, run `limactl start --name=playlet-e2e --mount-none template:docker-rootful`. The test discovers the forwarded Docker socket. Set `PLAYLET_LIMA_INSTANCE` to choose a specific instance. The Linux guest needs Landlock ABI v3 or newer, which OpenShell requires even for best-effort filesystem policies.
 

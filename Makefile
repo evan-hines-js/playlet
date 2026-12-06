@@ -24,8 +24,10 @@ vm:
 	cd runtime/openshell && OPENSHELL_VM_GATEWAY_NAME=playlet-vm mise run gateway:vm
 
 check-vm:
-	@"$(OPENSHELL_BIN)" gateway info -o json | jq -se 'length == 1 and any(.[0].compute_drivers[]?; .name == "vm" and .capabilities.driver_name == "openshell-driver-vm")' >/dev/null || { echo "Select an OpenShell gateway with the VM driver" >&2; exit 1; }
-	@report=$$(printf '%s\n' '{"message":"hello"}' | cargo run --quiet --locked --example run -- examples/echo.json demo echo vm-check) && \
+	@info=$$("$(OPENSHELL_BIN)" gateway info -o json) && \
+	  endpoint=$$(printf '%s\n' "$$info" | jq -er 'select(any(.compute_drivers[]?; .name == "vm" and .capabilities.driver_name == "openshell-driver-vm")) | .server | strings') || { echo "Select an OpenShell gateway with the VM driver" >&2; exit 1; }; \
+	  export OPENSHELL_GATEWAY_ENDPOINT="$$endpoint"; \
+	  report=$$(printf '%s\n' '{"message":"hello"}' | cargo run --quiet --locked --example run -- examples/echo.json demo echo vm-check) && \
 	  printf '%s\n' "$$report" | jq -se 'select(length == 1) | .[0] | select(.status == "success" and (.outputs.result | fromjson) == {"task_id":"vm-check","input":{"message":"hello"}})'
 
 check-kind:

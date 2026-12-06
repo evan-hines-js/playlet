@@ -2,8 +2,16 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+fn deadline(after_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    (now.as_millis() + u128::from(after_ms)).to_string()
+}
+
 fn launcher(envelope: Value) -> std::process::Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .arg(deadline(30_000))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -97,6 +105,7 @@ fn descendant_holding_pipes_cannot_block_final_report() {
 #[test]
 fn trailing_input_is_refused_before_starting_a_child() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .arg(deadline(30_000))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -106,4 +115,50 @@ fn trailing_input_is_refused_before_starting_a_child() {
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn lost_attach_expires_while_waiting_for_input() {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .arg(deadline(300))
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let open_pipe = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    drop(open_pipe);
+}
+
+#[test]
+fn deadline_stops_the_running_command_group_without_a_host() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let mut envelope = input("(echo ready > ready; /bin/sleep 2; echo late > marker) & wait");
+    envelope["input"]["task"]["workdir"] = json!(dir.path());
+    envelope["input"]["task"]["program"] = json!("/bin/sh");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .arg(deadline(1000))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{envelope}").unwrap();
+    let started = Instant::now();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "PLAYLET_STARTED"
+    );
+    assert!(!output.status.success());
+    assert!(dir.path().join("ready").exists());
+    // Observe the side effect after a surviving grandchild would have written it.
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(started.elapsed()));
+    assert!(!dir.path().join("marker").exists());
 }

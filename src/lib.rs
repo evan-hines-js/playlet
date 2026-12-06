@@ -9,9 +9,11 @@ pub use task::{Outputs, Report};
 #[cfg(feature = "executor")]
 mod attempt;
 #[cfg(feature = "executor")]
-pub use attempt::{Attempt, SandboxId};
+pub use attempt::{Attempt, GatewayTarget, SandboxId};
 #[cfg(feature = "executor")]
 pub mod constraints;
+#[cfg(feature = "executor")]
+mod deadline;
 #[cfg(feature = "executor")]
 mod executor;
 #[cfg(feature = "executor")]

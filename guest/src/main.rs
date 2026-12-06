@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use playlet::{
     CheckpointArchive, Outputs, Report,
@@ -41,8 +41,38 @@ fn restore_checkpoint(path: &Path, archive: &CheckpointArchive) -> Result<()> {
     Ok(())
 }
 
+// Arm before reading stdin. A lost attach can leave the input pipe open forever.
+fn arm_deadline() -> Result<()> {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::{getpgrp, getpid, setpgid};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let ms: u64 = std::env::args()
+        .nth(1)
+        .context("missing invocation deadline")?
+        .parse()?;
+    let start = std::time::Instant::now();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let remaining = Duration::from_millis(ms)
+        .checked_sub(now)
+        .filter(|d| !d.is_zero())
+        .context("invocation expired")?;
+    let group = getpid();
+    if getpgrp() != group {
+        setpgid(group, group)?;
+    }
+    std::thread::Builder::new()
+        .name("deadline".into())
+        .spawn(move || {
+            std::thread::sleep(remaining.saturating_sub(start.elapsed()));
+            let _ = killpg(group, Signal::SIGKILL);
+            std::process::exit(124);
+        })?;
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    arm_deadline()?;
     let mut envelope = Envelope::<ImageInput>::read(io::stdin().lock())?;
     if let Some(archive) = envelope.checkpoint.as_mut().and_then(|c| c.archive.take()) {
         restore_checkpoint(Path::new("/tmp/playlet-restore.tgz"), &archive)?;
