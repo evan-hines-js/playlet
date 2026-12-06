@@ -1,6 +1,6 @@
+use crate::CheckpointArchive;
 use crate::{Attempt, Report, SandboxId, policy::Governance, sandbox::OpenShell};
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
@@ -9,22 +9,29 @@ use tokio::sync::{mpsc, oneshot};
 pub enum ExecutionError {
     #[error("task refused: {0:#}")]
     Refused(#[source] anyhow::Error),
-    #[error("sandbox provisioning failed: {0:#}")]
-    Provision(#[source] anyhow::Error),
-    #[error("sandbox dispatch failed: {0:#}")]
-    Dispatch(#[source] anyhow::Error),
-    #[error("sandbox outcome unconfirmed: {0:#}")]
-    Unconfirmed(#[source] anyhow::Error),
+    #[error(transparent)]
+    Run(#[from] RunError),
     /// Deletion can be retried independently. A validated report, when available,
     /// remains available to the host even if the gateway lost the delete reply.
     #[error("task {task_id}, sandbox {sandbox}: deletion request unconfirmed: {source:#}")]
     Cleanup {
         task_id: String,
         sandbox: SandboxId,
-        outcome: Box<Result<ExecutionOutput, ExecutionError>>,
+        outcome: Box<Result<ExecutionOutput, RunError>>,
         #[source]
         source: anyhow::Error,
     },
+}
+
+/// Failures possible after admission, before requesting deletion.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("sandbox provisioning failed: {0:#}")]
+    Provision(#[source] anyhow::Error),
+    #[error("sandbox dispatch failed: {0:#}")]
+    Dispatch(#[source] anyhow::Error),
+    #[error("sandbox outcome unconfirmed: {0:#}")]
+    Unconfirmed(#[source] anyhow::Error),
     #[error("invalid task output: {0:#}")]
     Output(#[source] anyhow::Error),
 }
@@ -32,8 +39,8 @@ pub enum ExecutionError {
 /// Workspace transfer for one image invocation. The host owns both archives.
 #[derive(Clone, Copy, Default)]
 pub struct Workspace<'a> {
-    /// Compressed archive to deliver to the guest. An empty slice starts fresh.
-    pub restore: &'a [u8],
+    /// Compressed archive to deliver to the guest. Omit to start fresh.
+    pub restore: Option<&'a CheckpointArchive>,
     /// Request the archive produced by this invocation.
     pub capture: bool,
 }
@@ -41,19 +48,69 @@ pub struct Workspace<'a> {
 /// Validated workload output, also available inside a cleanup error.
 pub struct ExecutionOutput {
     pub report: Report,
-    pub checkpoint: Option<Vec<u8>>,
+    pub checkpoint: Option<CheckpointArchive>,
 }
 
 impl std::fmt::Debug for ExecutionOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionOutput")
             .field("success", &self.report.failure_message().is_none())
-            .field("checkpoint_bytes", &self.checkpoint.as_ref().map(Vec::len))
+            .field(
+                "checkpoint_bytes",
+                &self.checkpoint.as_ref().map(|c| c.as_bytes().len()),
+            )
             .finish_non_exhaustive()
     }
 }
 
-pub(crate) const MAX_CHECKPOINT_BYTES: usize = 20 << 20;
+/// Select a profile-owned service or supply a trusted registration for an image slot.
+#[derive(Clone, Copy)]
+pub enum Invocation<'a> {
+    Service(&'a serde_json::Value),
+    Image {
+        command: &'a crate::ImageCommand,
+        variables: Option<&'a serde_json::Value>,
+        workspace: Workspace<'a>,
+        progress: bool,
+    },
+}
+
+impl Invocation<'_> {
+    fn encode(&self, task_id: &str) -> Result<Vec<u8>> {
+        use crate::protocol::{Checkpoint, Envelope, ImageInput};
+        let task_id = task_id.to_owned();
+        match self {
+            Self::Service(input) => Envelope {
+                task_id,
+                input,
+                checkpoint: None,
+            }
+            .encode(),
+            Self::Image {
+                command,
+                variables,
+                workspace,
+                progress,
+            } => {
+                let checkpoint =
+                    (workspace.capture || workspace.restore.is_some()).then(|| Checkpoint {
+                        archive: workspace.restore.cloned(),
+                        save: workspace.capture,
+                    });
+                Envelope {
+                    task_id,
+                    checkpoint,
+                    input: ImageInput {
+                        task: *command,
+                        variables: *variables,
+                        progress: *progress,
+                    },
+                }
+                .encode()
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Executor {
@@ -62,7 +119,6 @@ pub struct Executor {
     constraints: crate::constraints::Constraints,
     timeout: NonZeroU32,
     gateway: OpenShell,
-    registered_image: Option<String>,
 }
 
 impl Executor {
@@ -80,7 +136,6 @@ impl Executor {
             constraints: Default::default(),
             timeout,
             gateway: OpenShell(openshell),
-            registered_image: None,
         })
     }
 
@@ -88,21 +143,13 @@ impl Executor {
         self.governance.assignments(&self.profile)
     }
 
-    /// Create a task-local binding. Shared profiles and other concurrent jobs are untouched.
-    pub fn with_image(&self, image: &str, paths: &[&str]) -> Result<Self> {
-        let mut bound = self.clone();
-        Arc::make_mut(&mut bound.governance).bind_image(&bound.profile, image, paths)?;
-        bound.registered_image = Some(image.into());
-        Ok(bound)
-    }
-
     pub fn profile(&self) -> &str {
         &self.profile
     }
 
-    pub fn constrained(mut self, constraints: crate::constraints::Constraints) -> Self {
-        self.constraints = constraints;
-        self
+    pub fn constrained(mut self, constraints: crate::constraints::Constraints) -> Result<Self> {
+        self.constraints = self.constraints.combine(constraints)?;
+        Ok(self)
     }
 
     /// Allocate an address before dispatch, for hosts that recover after restart.
@@ -118,76 +165,27 @@ impl Executor {
         self.gateway.request_deletion(sandbox.as_str()).await
     }
 
-    /// Admit a service and execute its configured command. Only the task ID and input are passed on stdin.
-    pub async fn execute(
-        &self,
-        service: &str,
-        task_id: &str,
-        input: &serde_json::Value,
-        progress: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Result<Report, ExecutionError> {
-        Ok(self
-            .execute_with_workspace(service, task_id, input, Workspace::default(), progress)
-            .await?
-            .report)
-    }
-
-    /// Execute with invocation-local workspace input and output. The host chooses
-    /// whether to persist a returned checkpoint, including on a task failure report.
-    pub async fn execute_with_workspace(
-        &self,
-        service: &str,
-        task_id: &str,
-        input: &serde_json::Value,
-        workspace: Workspace<'_>,
-        progress: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Result<ExecutionOutput, ExecutionError> {
-        self.attempt()
-            .execute(service, task_id, input, workspace, progress)
-            .await
-    }
-
-    fn request_body(
-        &self,
-        task_id: &str,
-        input: &serde_json::Value,
-        workspace: Workspace<'_>,
-    ) -> Result<Vec<u8>, ExecutionError> {
-        let mut envelope = serde_json::json!({"task_id":task_id,"input":input});
-        if workspace.capture || !workspace.restore.is_empty() {
-            if self.registered_image.is_none() {
-                return Err(ExecutionError::Refused(anyhow::anyhow!(
-                    "workspace transfer requires the registered image launcher"
-                )));
-            }
-            if workspace.restore.len() > MAX_CHECKPOINT_BYTES {
-                return Err(ExecutionError::Refused(anyhow::anyhow!(
-                    "workspace archive exceeds 20 MiB"
-                )));
-            }
-            envelope["checkpoint"] = serde_json::json!({"save":workspace.capture,"archive":STANDARD.encode(workspace.restore)});
+    fn execution_window(&self, policy_expiry: Option<i64>) -> Result<Duration, ExecutionError> {
+        let timeout = Duration::from_secs(self.timeout.get().into());
+        let Some(end) = self
+            .constraints
+            .expires_at
+            .into_iter()
+            .chain(policy_expiry)
+            .min()
+        else {
+            return Ok(timeout);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| ExecutionError::Refused(e.into()))?;
+        let remaining = Duration::from_secs(end.try_into().unwrap_or(0)).saturating_sub(now);
+        if remaining.is_zero() {
+            return Err(ExecutionError::Refused(anyhow::anyhow!(
+                "admission expired"
+            )));
         }
-        serde_json::to_vec(&envelope).map_err(|e| ExecutionError::Refused(e.into()))
-    }
-
-    fn seconds_remaining(&self) -> Result<u32, ExecutionError> {
-        let mut seconds = self.timeout.get();
-        if let Some(expires) = self.constraints.expires_at {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let remaining = u64::try_from(expires)
-                .unwrap_or_default()
-                .saturating_sub(now);
-            seconds = remaining.min(u64::from(seconds)) as u32;
-            if seconds == 0 {
-                return Err(ExecutionError::Refused(anyhow::anyhow!(
-                    "admission expired"
-                )));
-            }
-        }
-        Ok(seconds)
+        Ok(timeout.min(remaining))
     }
 
     pub(crate) async fn run(
@@ -195,65 +193,42 @@ impl Executor {
         name: SandboxId,
         service: &str,
         task_id: &str,
-        input: &serde_json::Value,
-        workspace: Workspace<'_>,
+        invocation: Invocation<'_>,
         progress: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        let mut launch = self
+        let launch = self
             .governance
-            .launch(&self.profile, service, &self.constraints.labels)
+            .launch(&self.profile, service, &self.constraints, &invocation)
             .map_err(ExecutionError::Refused)?;
-        self.constraints
-            .apply(&mut launch.settings.policy)
+        let body = invocation
+            .encode(task_id)
             .map_err(ExecutionError::Refused)?;
-        let launcher = self
-            .registered_image
-            .as_deref()
-            .filter(|_| launch.entry.program == "/playlet-task");
-        if let Some(image) = launcher {
-            crate::image::validate_input(input, image).map_err(ExecutionError::Refused)?;
-        }
-        let body = self.request_body(task_id, input, workspace)?;
-        if launcher.is_some() && body.len() > 36 << 20 {
-            return Err(ExecutionError::Refused(anyhow::anyhow!(
-                "image launcher input exceeds 36 MiB"
-            )));
-        }
-        let seconds = self.seconds_remaining()?;
+        let window = self.execution_window(launch.expires_at)?;
+        let deadline = tokio::time::Instant::now() + window;
+        let seconds = window.as_secs_f64().ceil() as u32;
         let progress = observe(progress);
         let task_id = task_id.to_owned();
         let gateway = self.gateway.clone();
-        let image = self.registered_image.clone();
-        let capture = workspace.capture;
         // The sandbox owner survives cancellation of the caller until it has requested deletion.
         let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let deadline = Duration::from_secs(seconds.into());
-            let execution = gateway.execute(
-                name.as_str(),
-                launch,
-                body,
-                seconds,
-                image.as_deref(),
-                capture,
-                &progress,
-            );
+            let execution = gateway.execute(name.as_str(), launch, body, seconds, &progress);
             let outcome = tokio::select! {
-                _ = tx.closed() => Err(ExecutionError::Unconfirmed(anyhow::anyhow!("caller cancelled"))),
-                result = tokio::time::timeout(deadline, execution) => result.unwrap_or_else(|_| {
-                    Err(ExecutionError::Unconfirmed(anyhow::anyhow!("reached {seconds}s deadline")))
+                _ = tx.closed() => Err(RunError::Unconfirmed(anyhow::anyhow!("caller cancelled"))),
+                result = tokio::time::timeout_at(deadline, execution) => result.unwrap_or_else(|_| {
+                    Err(RunError::Unconfirmed(anyhow::anyhow!("reached {seconds}s deadline")))
                 }),
             };
             progress("Releasing sandbox");
             let cleanup = gateway.request_deletion(name.as_str()).await;
             let outcome = outcome.map_err(|e| match e {
-                ExecutionError::Unconfirmed(e) => ExecutionError::Unconfirmed(
-                    e.context(format!("task {task_id}, sandbox {name}")),
-                ),
+                RunError::Unconfirmed(e) => {
+                    RunError::Unconfirmed(e.context(format!("task {task_id}, sandbox {name}")))
+                }
                 other => other,
             });
             let result = match cleanup {
-                Ok(()) => outcome,
+                Ok(()) => outcome.map_err(ExecutionError::Run),
                 Err(source) => Err(ExecutionError::Cleanup {
                     task_id,
                     sandbox: name,
@@ -266,7 +241,7 @@ impl Executor {
             }
         });
         rx.await.map_err(|_| {
-            ExecutionError::Unconfirmed(anyhow::anyhow!("sandbox owner ended without an outcome"))
+            RunError::Unconfirmed(anyhow::anyhow!("sandbox owner ended without an outcome"))
         })?
     }
 }

@@ -1,6 +1,6 @@
-#![cfg(all(unix, feature = "executor"))]
+#![cfg(unix)]
 
-use playlet::{ExecutionError, Executor, SandboxId, Workspace};
+use playlet::{ExecutionError, Executor, ImageCommand, Invocation, SandboxId, Workspace};
 use serde_json::{Value, json};
 use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -18,7 +18,10 @@ async fn rejected_image_output_leaves_a_retryable_workspace() {
     // An isolated process owns the image tool environment for this scenario.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    executable(&root.join("openshell"), include_str!("fixtures/openshell"));
+    executable(
+        &root.join("openshell"),
+        include_str!("../../tests/fixtures/openshell"),
+    );
     executable(
         &root.join("export"),
         "#!/bin/sh\ntouch \"$PLAYLET_TEST_GATEWAY/exported\"\nprintf fixture",
@@ -31,6 +34,7 @@ async fn rejected_image_output_leaves_a_retryable_workspace() {
             "--nocapture",
         ])
         .env("PLAYLET_TEST_GATEWAY", root)
+        .env("PLAYLET_NATIVE_GUEST", env!("CARGO_BIN_EXE_playlet-task"))
         .env("PLAYLET_CRANE", root.join("export"))
         .env("PLAYLET_ROOTFS_TOOL", root.join("pack"))
         .status()
@@ -39,13 +43,20 @@ async fn rejected_image_output_leaves_a_retryable_workspace() {
 }
 
 async fn exercise_recovery(root: &Path) {
-    let mut policy: Value = serde_json::from_str(include_str!("../examples/echo.json")).unwrap();
+    let mut policy: Value = serde_json::from_str(include_str!("../../examples/echo.json")).unwrap();
     let sandbox = &mut policy["workers"]["demo"]["sandbox"];
     sandbox["source"] = json!("registered_image");
     sandbox["tasks"]["echo"]["program"] = json!("/playlet-task");
     let image = format!("test/app@sha256:{}", "a".repeat(64));
-    let input =
-        json!({"handle":"job", "task":{"image":image,"command":["/app/run"], "workdir":"/app"}});
+    let registration = json!({"handle":"job","image":image,"program":"/bin/cat","workdir":"/"});
+    let command: ImageCommand = serde_json::from_value(registration.clone()).unwrap();
+    let variables = json!({"task":{"program":"/other"}, "image":"unregistered"});
+    let invocation = |workspace| Invocation::Image {
+        command: &command,
+        variables: Some(&variables),
+        workspace,
+        progress: true,
+    };
     let executor = Executor::new(
         serde_json::from_value(policy).unwrap(),
         "demo".into(),
@@ -53,12 +64,15 @@ async fn exercise_recovery(root: &Path) {
         root.join("openshell"),
     )
     .unwrap();
-    let unbound = executor.execute("echo", "unbound", &input, |_| {}).await;
+    let unbound = executor
+        .attempt()
+        .execute("echo", "unbound", Invocation::Service(&variables), |_| {})
+        .await;
     assert!(matches!(unbound, Err(ExecutionError::Refused(_))));
-    let executor = executor.with_image(&image, &[]).unwrap();
-    check_image_admission(&executor, &input, root).await;
+    check_image_admission(&registration, root);
+    let old = b"old".to_vec().try_into().unwrap();
     let workspace = Workspace {
-        restore: b"old",
+        restore: Some(&old),
         capture: true,
     };
     const VALID: &str =
@@ -75,23 +89,39 @@ async fn exercise_recovery(root: &Path) {
             "exit 0",
             false,
         ),
+        (
+            "echo 'PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}'; echo PLAYLET_STATE bmV3",
+            "exit 0",
+            false,
+        ),
         (VALID, "exit 0", true),
     ] {
         fs::write(root.join("image.sh"), script).unwrap();
         fs::write(root.join("delete.sh"), cleanup).unwrap();
         let result = executor
-            .execute_with_workspace("echo", "resume", &input, workspace, |_| {})
+            .attempt()
+            .execute("echo", "resume", invocation(workspace), |_| {})
             .await;
         if ok {
             let output = result.unwrap();
-            assert_eq!(output.checkpoint.as_deref(), Some(b"new".as_slice()));
+            assert_eq!(
+                output
+                    .checkpoint
+                    .as_ref()
+                    .map(playlet::CheckpointArchive::as_bytes),
+                Some(b"new".as_slice())
+            );
         } else {
             assert!(matches!(
                 result,
-                Err(ExecutionError::Unconfirmed(_) | ExecutionError::Output(_))
+                Err(ExecutionError::Run(
+                    playlet::RunError::Unconfirmed(_) | playlet::RunError::Output(_)
+                ))
             ));
         }
         let sent: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
+        assert_eq!(sent["input"]["variables"], variables);
+        assert_eq!(sent["input"]["task"]["program"], "/bin/cat");
         assert_eq!(sent["checkpoint"], json!({"archive":"b2xk","save":true}));
     }
     // Persist just the address before dispatch. Reconcile a dropped deletion
@@ -100,7 +130,7 @@ async fn exercise_recovery(root: &Path) {
     let address = serde_json::to_string(attempt.sandbox_id()).unwrap();
     fs::write(root.join("delete.sh"), "exit 1").unwrap();
     let error = attempt
-        .execute("echo", "lost-ack", &input, workspace, |_| {})
+        .execute("echo", "lost-ack", invocation(workspace), |_| {})
         .await
         .unwrap_err();
     let ExecutionError::Cleanup {
@@ -116,7 +146,11 @@ async fn exercise_recovery(root: &Path) {
     let saved: SandboxId = serde_json::from_str(&address).unwrap();
     assert_eq!(saved, sandbox);
     assert_eq!(
-        outcome.unwrap().checkpoint.as_deref(),
+        outcome
+            .unwrap()
+            .checkpoint
+            .as_ref()
+            .map(playlet::CheckpointArchive::as_bytes),
         Some(b"new".as_slice())
     );
     assert_eq!(
@@ -125,35 +159,52 @@ async fn exercise_recovery(root: &Path) {
     );
     fs::write(root.join("delete.sh"), "exit 0").unwrap();
     executor.request_deletion(&saved).await.unwrap();
-    executor
-        .execute("echo", "fresh", &input, |_| {})
-        .await
-        .unwrap();
+    fs::write(
+        root.join("image.sh"),
+        r#"exec "$PLAYLET_NATIVE_GUEST" < input"#,
+    )
+    .unwrap();
+    for (variables, expected) in [
+        (Some(&variables), variables.to_string()),
+        (None, String::new()),
+        (Some(&Value::Null), "null".to_owned()),
+    ] {
+        let invocation = Invocation::Image {
+            command: &command,
+            variables,
+            workspace: Workspace::default(),
+            progress: true,
+        };
+        let outcome = executor
+            .attempt()
+            .execute("echo", "fresh", invocation, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.outputs()["stdout"], expected);
+        assert_eq!(outcome.report.outputs()["handle"], "job");
+        assert_eq!(outcome.report.outputs()["image"], image);
+        assert!(outcome.checkpoint.is_none());
+    }
     let sent: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
     assert!(sent.get("checkpoint").is_none());
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    assert_eq!(calls.lines().filter(|call| *call == "delete").count(), 7);
+    assert_eq!(calls.lines().filter(|call| *call == "delete").count(), 10);
 }
 
-async fn check_image_admission(executor: &Executor, input: &Value, root: &Path) {
+fn check_image_admission(registration: &Value, root: &Path) {
     for (key, invalid) in [
         ("image", json!("another:tag")),
-        ("command", json!([])),
-        ("command", json!(["/app/run", "bad\0arg"])),
-        ("env", json!(["malformed-private-value"])),
-        ("env", json!(["=value"])),
-        ("workdir", json!("")),
+        ("program", json!("")),
+        ("args", json!(["bad\0arg"])),
+        ("env", json!({"a=b": "private-value"})),
+        ("workdir", json!("relative")),
     ] {
-        let mut request = input.clone();
-        request["task"][key] = invalid;
-        let result = executor.execute("echo", "rejected", &request, |_| {}).await;
-        assert!(matches!(result, Err(ExecutionError::Refused(_))), "{key}");
-        assert!(
-            !result
-                .unwrap_err()
-                .to_string()
-                .contains("malformed-private-value")
-        );
+        let mut request = registration.clone();
+        request[key] = invalid;
+        let error = serde_json::from_value::<ImageCommand>(request)
+            .err()
+            .expect(key);
+        assert!(!error.to_string().contains("private-value"));
     }
     assert!(!root.join("exported").exists() && !root.join("name").exists());
 }

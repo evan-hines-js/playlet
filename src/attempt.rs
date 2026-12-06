@@ -1,5 +1,5 @@
 //! A host can persist a cleanup address before dispatching an invocation.
-use crate::{ExecutionError, ExecutionOutput, Executor, Workspace};
+use crate::{ExecutionError, ExecutionOutput, Executor, Invocation};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -56,12 +56,11 @@ impl Attempt<'_> {
         self,
         service: &str,
         task_id: &str,
-        input: &serde_json::Value,
-        workspace: Workspace<'_>,
+        invocation: Invocation<'_>,
         progress: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<ExecutionOutput, ExecutionError> {
         self.executor
-            .run(self.id, service, task_id, input, workspace, progress)
+            .run(self.id, service, task_id, invocation, progress)
             .await
     }
 }

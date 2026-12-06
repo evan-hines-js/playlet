@@ -3,21 +3,23 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type Labels = BTreeMap<String, String>;
-type Checks = BTreeMap<String, Value>;
+pub type Checks = BTreeMap<String, Value>;
 
 /// Operator configuration validated before it can be used to admit work.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(try_from = "Specification")]
 pub struct Governance(Specification);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Specification {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reserved_labels: BTreeSet<String>,
     pub workers: BTreeMap<String, Profile>,
     pub policies: BTreeMap<String, Requirement>,
     pub exceptions: Vec<Exception>,
@@ -78,11 +80,16 @@ pub(crate) enum OutputFormat {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ImageSource {
+enum ImageSource {
     RegisteredImage,
-    #[serde(skip)]
-    StagedImage(std::path::PathBuf),
-    Image(String),
+    #[serde(untagged)]
+    Direct(DirectSource),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectSource {
+    Image(crate::PinnedImage),
     Template(String),
     RootfsArchive(String),
 }
@@ -92,6 +99,26 @@ pub(crate) enum ImageSource {
 struct Requirement {
     pub selector: Labels,
     pub requires: Checks,
+}
+
+impl Requirement {
+    fn selects(&self, labels: &Labels) -> bool {
+        self.selector.iter().all(|(k, v)| labels.get(k) == Some(v))
+    }
+}
+
+pub(crate) fn extend_checks<V: PartialEq>(
+    base: &mut BTreeMap<String, V>,
+    additions: BTreeMap<String, V>,
+) -> Result<()> {
+    for (key, value) in additions {
+        ensure!(
+            base.get(&key).is_none_or(|existing| existing == &value),
+            "conflicting restriction for {key}"
+        );
+        base.insert(key, value);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,17 +132,20 @@ struct Exception {
     pub expires_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Disposition {
     Enforced,
     Excepted,
 }
 
 /// Evidence of a successful admission. Only the policy evaluator constructs it.
+#[derive(Debug, Serialize)]
 pub struct Admission {
     labels: Labels,
     sandbox: Sandbox,
     decisions: BTreeMap<String, Disposition>,
+    expires_at: Option<i64>,
 }
 
 impl Admission {
@@ -135,34 +165,50 @@ impl Admission {
         self.decisions.get(policy).copied()
     }
 
-    pub(crate) fn into_launch(mut self, service: &str) -> Result<Launch> {
+    fn into_launch(mut self, service: &str, capture: Option<bool>) -> Result<Launch> {
         let entry = self
             .sandbox
             .tasks
             .remove(service)
             .context("worker profile does not allow that service")?;
-        let source = self
-            .sandbox
-            .source
-            .take()
-            .context("worker profile has no sandbox source")?;
-        ensure!(
-            !matches!(source, ImageSource::RegisteredImage),
-            "image slot has no pinned revision"
-        );
+        let source = match (self.sandbox.source, capture) {
+            (Some(ImageSource::Direct(DirectSource::Image(image))), Some(capture)) => {
+                ensure!(
+                    self.sandbox
+                        .settings
+                        .policy
+                        .pointer("/filesystem_policy/read_only")
+                        .is_some_and(Value::is_array),
+                    "registered image service requires an operator read-only filesystem policy"
+                );
+                LaunchSource::Registered { image, capture }
+            }
+            (Some(ImageSource::Direct(source)), None) => LaunchSource::Direct(source),
+            _ => anyhow::bail!("service requires a bound sandbox source"),
+        };
         Ok(Launch {
             labels: self.labels,
             settings: self.sandbox.settings,
+            expires_at: self.expires_at,
             source,
             entry,
         })
     }
 }
 
+pub(crate) enum LaunchSource {
+    Registered {
+        image: crate::PinnedImage,
+        capture: bool,
+    },
+    Direct(DirectSource),
+}
+
 pub(crate) struct Launch {
+    pub expires_at: Option<i64>,
     pub labels: Labels,
     pub settings: Settings,
-    pub source: ImageSource,
+    pub source: LaunchSource,
     pub entry: Entrypoint,
 }
 
@@ -216,7 +262,7 @@ impl Sandbox {
             self.source.is_some() || self.tasks.is_empty(),
             "select a sandbox source before enabling workloads"
         );
-        if let Some(ImageSource::Template(name)) = &self.source {
+        if let Some(ImageSource::Direct(DirectSource::Template(name))) = &self.source {
             ensure!(
                 !name.trim().is_empty() && !name.contains(['\0', '\n', '\r']),
                 "invalid sandbox template name"
@@ -248,19 +294,15 @@ impl Sandbox {
                 "task {name} needs an absolute executable and valid argv"
             );
         }
-        if let Some(ImageSource::Image(image)) = &self.source {
+        if matches!(self.source, Some(ImageSource::RegisteredImage)) {
             ensure!(
-                image
-                    .rsplit_once("@sha256:")
-                    .is_some_and(|(repo, digest)| !repo.is_empty()
-                        && !repo.starts_with('/')
-                        && !repo.starts_with('.')
-                        && digest.len() == 64
-                        && digest.bytes().all(|b| b.is_ascii_hexdigit())),
-                "sandbox image must be pinned by digest"
+                self.tasks
+                    .values()
+                    .all(|entry| entry.program == "/playlet-task" && entry.args.is_empty()),
+                "registered image services require the bundled launcher"
             );
         }
-        if let Some(ImageSource::RootfsArchive(name)) = &self.source {
+        if let Some(ImageSource::Direct(DirectSource::RootfsArchive(name))) = &self.source {
             ensure!(
                 !name.starts_with('.')
                     && name
@@ -339,67 +381,76 @@ impl TryFrom<Specification> for Governance {
     }
 }
 
+fn unix_seconds() -> Result<i64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
 impl Governance {
-    /// Resolve the operator's explicit image slot before evaluating all admission rules.
-    pub(crate) fn bind_image(&mut self, profile: &str, image: &str, paths: &[&str]) -> Result<()> {
-        let sandbox = &mut self
+    /// Deliver only this worker's profile and the policies that apply to its labels.
+    pub fn for_worker(&self, id: &str) -> Result<Self> {
+        let worker = self.0.workers.get(id).context("unknown worker")?;
+        let policies: BTreeMap<_, _> = self
             .0
-            .workers
-            .get_mut(profile)
-            .context("Unknown image profile")?
-            .sandbox;
-        ensure!(
-            matches!(sandbox.source, Some(ImageSource::RegisteredImage)),
-            "Profile does not accept registered images"
-        );
-        let (repo, digest) = image
-            .split_once("@sha256:")
-            .context("Expected a pinned OCI image")?;
-        ensure!(
-            repo.split('/')
-                .all(|s| !s.is_empty() && s != "." && s != "..")
-                && repo
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"./-_:".contains(&b))
-                && digest.len() == 64
-                && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid OCI repository or digest"
-        );
-        sandbox.source = Some(ImageSource::Image(image.into()));
-        let read = sandbox
-            .settings
-            .policy
-            .pointer_mut("/filesystem_policy/read_only")
-            .and_then(Value::as_array_mut)
-            .context("Image profile must declare read-only guest paths")?;
-        for path in paths {
-            // Permit an image's application paths while preserving OpenShell's private runtime directories.
-            if !path.starts_with('/') || *path == "/" {
-                continue;
-            }
-            let first = path[1..].split('/').next().unwrap_or_default();
-            ensure!(
-                !first.is_empty()
-                    && !first.starts_with('.')
-                    && !matches!(
-                        first,
-                        "proc" | "dev" | "sys" | "run" | "boot" | "root" | "staging" | "state"
-                    )
-                    && !path.split('/').any(|s| s == "." || s == "..")
-                    && !path.starts_with("/opt/openshell")
-                    && !path.starts_with("/etc/openshell"),
-                "Image executable or working directory uses a reserved guest path"
-            );
-            if !read.iter().any(|v| v.as_str() == Some(path)) {
-                read.push(Value::from(*path));
-            }
+            .policies
+            .iter()
+            .filter(|(_, rule)| rule.selects(&worker.labels))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let exceptions = self
+            .0
+            .exceptions
+            .iter()
+            .filter(|e| e.worker == id && policies.contains_key(&e.policy))
+            .cloned()
+            .collect();
+        let reserved_labels = self
+            .0
+            .reserved_labels
+            .iter()
+            .cloned()
+            .chain(
+                self.0
+                    .policies
+                    .values()
+                    .flat_map(|p| p.selector.keys().cloned()),
+            )
+            .collect();
+        Specification {
+            reserved_labels,
+            workers: BTreeMap::from([(id.to_owned(), worker.clone())]),
+            policies,
+            exceptions,
         }
-        sandbox.validate()
+        .try_into()
     }
 
-    pub(crate) fn launch(&self, profile: &str, service: &str, labels: &Labels) -> Result<Launch> {
-        let mut launch = self.admit(profile)?.into_launch(service)?;
-        for (key, value) in labels {
+    pub fn with_additional(&self, id: &str, checks: Checks) -> Result<Self> {
+        let mut spec = self.0.clone();
+        let worker = spec.workers.get_mut(id).context("unknown worker")?;
+        extend_checks(&mut worker.additional, checks)?;
+        spec.try_into()
+    }
+
+    pub(crate) fn launch(
+        &self,
+        profile: &str,
+        service: &str,
+        constraints: &crate::constraints::Constraints,
+        invocation: &crate::Invocation<'_>,
+    ) -> Result<Launch> {
+        let now = unix_seconds()?;
+        let admission = self.evaluate(profile, now, Some(invocation), constraints)?;
+        let mut launch = admission.into_launch(
+            service,
+            match invocation {
+                crate::Invocation::Service(_) => None,
+                crate::Invocation::Image { workspace, .. } => Some(workspace.capture),
+            },
+        )?;
+        for (key, value) in &constraints.labels {
             ensure!(
                 valid_metadata_key(key) && !value.contains(['\0', '\n', '\r']),
                 "invalid invocation label"
@@ -409,6 +460,7 @@ impl Governance {
             }
             ensure!(
                 !launch.labels.contains_key(key)
+                    && !self.0.reserved_labels.contains(key)
                     && !self
                         .0
                         .policies
@@ -444,20 +496,36 @@ impl Governance {
     }
 
     pub fn admit(&self, id: &str) -> Result<Admission> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs()
-            .try_into()?;
-        self.admit_at(id, now)
+        self.admit_at(id, unix_seconds()?)
     }
 
-    fn admit_at(&self, id: &str, now: i64) -> Result<Admission> {
+    pub fn admit_at(&self, id: &str, now: i64) -> Result<Admission> {
+        self.evaluate(id, now, None, &Default::default())
+    }
+
+    fn evaluate(
+        &self,
+        id: &str,
+        now: i64,
+        invocation: Option<&crate::Invocation<'_>>,
+        constraints: &crate::constraints::Constraints,
+    ) -> Result<Admission> {
         let agent = self
             .0
             .workers
             .get(id)
             .context("worker has no centrally assigned profile")?;
-        let mut spec = serde_json::to_value(&agent.sandbox)?;
+        let mut sandbox = agent.sandbox.clone();
+        if let Some(crate::Invocation::Image { command, .. }) = invocation {
+            ensure!(
+                matches!(sandbox.source, Some(ImageSource::RegisteredImage)),
+                "profile does not accept registered images"
+            );
+            sandbox.source = Some(ImageSource::Direct(DirectSource::Image(
+                command.spec().image.clone(),
+            )));
+        }
+        let mut spec = serde_json::to_value(sandbox)?;
         // These native settings can only remove capabilities. Other local checks
         // are admission predicates and cannot mutate the launch configuration.
         for (pointer, value) in &agent.additional {
@@ -474,26 +542,32 @@ impl Governance {
             }
         }
         let mut decisions = BTreeMap::new();
+        let mut expires_at: Option<i64> = None;
         for (name, rule) in &self.0.policies {
-            if !rule
-                .selector
-                .iter()
-                .all(|(k, v)| agent.labels.get(k) == Some(v))
-            {
+            if !rule.selects(&agent.labels) {
                 continue;
             }
-            if self.0.exceptions.iter().any(|e| {
-                e.worker == id
-                    && e.policy == *name
-                    && e.approved_requirement == *rule
-                    && now < e.expires_at
-            }) {
+            if let Some(end) = self
+                .0
+                .exceptions
+                .iter()
+                .filter(|e| {
+                    e.worker == id
+                        && e.policy == *name
+                        && e.approved_requirement == *rule
+                        && now < e.expires_at
+                })
+                .map(|e| e.expires_at)
+                .max()
+            {
+                expires_at = Some(expires_at.map_or(end, |earlier| earlier.min(end)));
                 decisions.insert(name.clone(), Disposition::Excepted);
             } else {
                 inherit_sections(&mut spec, &rule.requires);
                 decisions.insert(name.clone(), Disposition::Enforced);
             }
         }
+        constraints.apply(&mut spec["policy"])?;
         for (name, decision) in &decisions {
             if *decision == Disposition::Enforced {
                 enforce(&self.0.policies[name].requires, &spec, name)?;
@@ -506,6 +580,7 @@ impl Governance {
             labels: agent.labels.clone(),
             sandbox,
             decisions,
+            expires_at,
         })
     }
 }
@@ -525,6 +600,175 @@ mod tests {
 
     fn admit(spec: &Specification, id: &str, now: i64) -> Result<Admission> {
         Governance::try_from(spec.clone())?.admit_at(id, now)
+    }
+
+    fn network(mask: u8) -> Value {
+        let mut rules = serde_json::Map::new();
+        for (bit, name) in [(1, "one"), (2, "two")] {
+            if bit & mask != 0 {
+                rules.insert(name.into(), json!({}));
+            }
+        }
+        Value::Object(rules)
+    }
+
+    fn check_network_pair(policy: &Governance, allowed: u8, first: u8, second: u8) {
+        let policies = [first, second].map(|mask| {
+            (
+                format!("mask-{mask}"),
+                json!({"version":1,"network_policies":network(mask)}),
+            )
+        });
+        let constraints = crate::constraints::Constraints {
+            policies: policies.into(),
+            ..Default::default()
+        };
+        let intersection = allowed & first & second;
+        for now in [9, 10] {
+            let expected =
+                (first | second) & !allowed == 0 && (now < 10 || intersection == allowed);
+            let admission = policy.evaluate("a", now, None, &constraints);
+            assert_eq!(
+                admission.is_ok(),
+                expected,
+                "allowed={allowed} first={first} second={second} now={now}"
+            );
+            if let Ok(admission) = admission {
+                assert_eq!(
+                    admission.sandbox.settings.policy["network_policies"],
+                    network(intersection)
+                );
+                assert_eq!(admission.expires_at, (now < 10).then_some(10));
+            }
+        }
+    }
+
+    fn check_network_pairs(policy: &Governance, allowed: u8) {
+        for first in 0..4 {
+            for second in 0..4 {
+                check_network_pair(policy, allowed, first, second);
+            }
+        }
+    }
+
+    #[test]
+    fn admission_simulates_every_pair_of_network_restrictions_and_waiver_expiry() {
+        for allowed in 0..4 {
+            let mut spec = config();
+            let sandbox = &mut spec.workers.get_mut("a").unwrap().sandbox;
+            sandbox.settings.policy["network_policies"] = network(allowed);
+            // The assigned rule requires the worker's exact original network.
+            let rule = spec.policies.get_mut("protected").unwrap();
+            rule.requires
+                .insert("/policy/network_policies".into(), network(allowed));
+            spec.exceptions.push(Exception {
+                worker: "a".into(),
+                policy: "protected".into(),
+                approved_requirement: rule.clone(),
+                reason: "reviewed".into(),
+                expires_at: 10,
+            });
+            let full = Governance::try_from(spec).unwrap();
+            let scoped = full.for_worker("a").unwrap();
+            check_network_pairs(&full, allowed);
+            check_network_pairs(&scoped, allowed);
+        }
+    }
+
+    #[test]
+    fn additional_worker_checks_accumulate_and_conflicts_refuse_composition() {
+        let mut spec = config();
+        spec.workers
+            .get_mut("a")
+            .unwrap()
+            .sandbox
+            .settings
+            .providers
+            .push("forge".into());
+        let base = Governance::try_from(spec).unwrap();
+        let restricted = base
+            .with_additional("a", Checks::from([("/providers".into(), json!([]))]))
+            .unwrap();
+        let scoped = restricted
+            .for_worker("a")
+            .unwrap()
+            .with_additional("a", Checks::new())
+            .unwrap();
+        assert!(
+            scoped
+                .admit_at("a", 1)
+                .unwrap()
+                .sandbox
+                .settings
+                .providers
+                .is_empty()
+        );
+        assert!(
+            scoped
+                .with_additional("a", Checks::from([("/providers".into(), json!(["forge"]))]))
+                .is_err()
+        );
+        assert_eq!(
+            base.admit_at("a", 1).unwrap().sandbox.settings.providers,
+            ["forge"]
+        );
+    }
+
+    #[test]
+    fn registered_slot_requires_operator_filesystem_settings_and_the_guest_launcher() {
+        let mut profile = serde_json::to_value(config()).unwrap();
+        let sandbox = &mut profile["workers"]["a"]["sandbox"];
+        sandbox["source"] = json!("registered_image");
+        sandbox["tasks"] = json!({"run":{"program":"/playlet-task"}});
+        let command =
+            serde_json::from_value(json!({"image":format!("app@sha256:{}", "a".repeat(64)),
+            "handle":"app","program":"/app/run","workdir":"/app"}))
+            .unwrap();
+        let invocation = crate::Invocation::Image {
+            command: &command,
+            variables: None,
+            workspace: Default::default(),
+            progress: false,
+        };
+        let launch = |profile: Value| {
+            serde_json::from_value::<Governance>(profile)
+                .unwrap()
+                .launch("a", "run", &Default::default(), &invocation)
+        };
+        assert!(launch(profile.clone()).is_err());
+        profile["policies"]["protected"]["requires"]["/policy/filesystem_policy"] =
+            json!({"read_only":["/playlet-task"]});
+        assert!(launch(profile.clone()).is_ok());
+        profile["workers"]["a"]["sandbox"]["tasks"]["run"]["program"] = json!("/other");
+        assert!(serde_json::from_value::<Governance>(profile).is_err());
+    }
+
+    #[test]
+    fn fixed_images_and_command_registrations_admit_the_same_references() {
+        let digest = "a".repeat(64);
+        for (name, valid) in [
+            ("registry:5000/team/app", true),
+            ("registry:invalid/team/app", false),
+            ("team//app", false),
+            ("team/app:", false),
+            ("app", true),
+        ] {
+            let reference = format!("{name}@sha256:{digest}");
+            let mut profile = serde_json::to_value(config()).unwrap();
+            profile["workers"]["a"]["sandbox"]["source"] = json!({"image":reference});
+            let command =
+                json!({"handle":"version","program":"runner","workdir":"/app","image":reference});
+            assert_eq!(
+                serde_json::from_value::<Governance>(profile).is_ok(),
+                valid,
+                "{name}"
+            );
+            assert_eq!(
+                serde_json::from_value::<crate::ImageCommand>(command).is_ok(),
+                valid,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -633,6 +877,7 @@ mod tests {
             admit(&g, "a", 9).unwrap().disposition("protected"),
             Some(Disposition::Excepted)
         );
+        assert_eq!(admit(&g, "a", 9).unwrap().expires_at, Some(10));
         assert!(admit(&g, "b", 9).is_err());
         assert!(admit(&g, "a", 10).is_err());
         g.policies

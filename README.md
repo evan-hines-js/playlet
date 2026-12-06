@@ -30,7 +30,7 @@ The command receives `{"task_id":"task-1","input":{"message":"hello"}}` on stdin
 
 ## Use Playlet in an app
 
-The [example app](examples/app/src/main.rs) takes a request ID and a message. At startup it loads the operator's profile and creates an `Executor`. Its request handler calls `execute` with the selected service, request ID and JSON input, checks the task report, then reads the echoed message from the service output. Run it against your configured gateway from the checkout.
+The [example app](examples/app/src/main.rs) takes a request ID and a message. At startup it loads the operator's profile and creates an `Executor`. Its request handler calls `executor.attempt().execute` with the selected service, request ID and `Invocation::Service(&input)`, checks the task report, then reads the echoed message from the service output. Run it against your configured gateway from the checkout.
 
 ```sh
 cargo run --locked -p playlet-example-app -- request-42 "Hello from my app"
@@ -46,28 +46,35 @@ For recovery after a host restart, call `Executor::attempt()` and persist its `s
 
 ## Running a customer image
 
-A host that accepts OCI images can register an immutable image digest and select the command, arguments, environment and working directory for that version. Configure its sandbox profile with `"source":"registered_image"`, a service entry that runs `/playlet-task` and a read-only filesystem policy for that executable and the image's application paths. Call `Executor::with_image` with the registered digest and application paths, then pass the launcher's input to `execute`.
+Configure an operator profile with `"source":"registered_image"`, a service that runs `/playlet-task` without arguments, and a filesystem policy granting the launcher and application paths they need. Binding a command selects the image digest. The profile owns all filesystem grants.
 
-For example, a host running an invoice checker would assemble this input from its registration and the current workflow step.
+Deserialize an `ImageCommand` from the host's trusted registration. For example, this registration runs an invoice checker from its application directory. Replace the example digest with the digest of the published image.
 
 ```json
 {
   "handle": "invoice-check@1",
-  "task": {
-    "image": "<registered repository and digest>",
-    "command": ["/app/check-invoice"],
-    "env": [],
-    "workdir": "/app"
-  },
-  "variables": {"invoice_id": "inv-42"}
+  "image": "registry.example/invoices@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "program": "/app/check-invoice",
+  "args": [],
+  "env": {},
+  "workdir": "/app"
 }
 ```
 
-For live progress, set `"progress": true` alongside `handle` in the launcher input. The launcher sets `PLAYLET_PROGRESS_FD=3` for the executable. Write a newline-terminated message under 4 KiB to that descriptor to deliver it to the executor’s progress callback with a `Workload progress ` prefix. The launcher bounds progress to 384 KiB per invocation.
+Pass the validated registration and the caller's variables as separate arguments within the invocation.
 
-For the bundled image launcher, Playlet checks the image identity, command, working directory and environment entries before fetching the filesystem. `ImageCommand` is the SDK type for the `task` field. Use the profile’s OpenShell providers for supported credentials and keep secret values out of command arguments, labels and progress messages.
+```rust
+let variables = serde_json::json!({"invoice_id": "inv-42"});
+let invocation = playlet::Invocation::Image {
+    command: &registration,
+    variables: Some(&variables),
+    workspace: playlet::Workspace::default(),
+    progress: true,
+};
+let output = executor.attempt().execute("check", "task-42", invocation, observe).await?;
+```
 
-The customer executable receives the JSON in `variables` on stdin. Its exit code, stdout and stderr appear in the report. Keep registration and executable selection in the trusted host when callers may supply workflow input. The host decides where to persist the report and how to resume the workflow.
+The executable receives only the serialized variables on stdin. Omitting variables gives it empty stdin. Its exit code, stdout, stderr, image digest and registration handle appear in the report. With progress enabled the launcher sets `PLAYLET_PROGRESS_FD=3`. A newline-terminated message of up to 4 KiB on that descriptor reaches the callback with a `Workload progress ` prefix. The launcher bounds progress to 384 KiB per invocation. Use the profile's OpenShell providers for supported credentials.
 
 Install Go and `crane` on the host, then build and select the two helpers from this checkout. The archive writer runs on the host. The Rust guest launcher is a static Linux amd64 executable.
 
@@ -84,7 +91,7 @@ Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installat
 
 One invocation runs one admitted service. An agent such as Claude Code or OpenCode can be that service. The trusted host owns the conversation, task identity, retry decisions and durable workspace storage. Playlet owns admission, sandbox execution, bounded progress and output, the terminal report and the deletion request.
 
-For registered images, `Executor::execute_with_workspace` accepts an optional restore archive as borrowed bytes (an empty slice starts fresh). Set `Workspace::capture` to receive the guest’s replacement archive in `ExecutionOutput::checkpoint` on a successful SDK return or in the original outcome carried by a cleanup error. The host decides where to store that value and which future invocation receives it. Ordinary `execute` calls start fresh, including when they reuse the same executor.
+For an image invocation, pass an optional `&CheckpointArchive` in `Workspace::restore` and set `Workspace::capture` to request a replacement. Archives accept 1 byte through 20 MiB. The guest makes restored bytes available at `/tmp/playlet-restore.tgz` and reads a requested replacement from `/tmp/playlet-checkpoint.tgz`. The host can use `ExecutionOutput::checkpoint` from a completed invocation or from the outcome in a cleanup error. A default workspace starts fresh. Playlet stores no task or checkpoint records.
 
 A job that needs a second image, such as a web server alongside a test runner, needs independently managed workloads and explicit network and volume sharing. The pinned OpenShell VM driver boots a microVM for each sandbox. Launching two sandboxes gives them separate instances of localhost. A shared-VM implementation would need backend support for multiple workload filesystems and policy enforcement within that VM. [OpenShell VM driver](runtime/openshell/crates/openshell-driver-vm/README.md)
 
@@ -92,6 +99,6 @@ If Kubernetes becomes a caller, its CRI v1 runtime and image services belong in 
 
 ## Verification
 
-Run `make check` to check formatting, lint the Rust code and run the executor and filesystem helper tests.
+Run `make check` to build the static guest, check formatting, lint the workspace and run the Rust and Go tests. The admission simulation enumerates pairs of network restrictions on either side of waiver expiry and compares full and worker-scoped governance against the same expected outcome. The gateway simulation exercises the public SDK with the native guest and injects malformed output and lost deletion acknowledgements. Use `make check-vm` with a configured OpenShell gateway for a live VM run.
 
 Licensed under [Apache-2.0](LICENSE).

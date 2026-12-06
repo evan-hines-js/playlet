@@ -13,9 +13,13 @@ fn launcher(envelope: Value) -> std::process::Child {
     child
 }
 
+fn image() -> String {
+    format!("test@sha256:{}", "a".repeat(64))
+}
+
 fn input(script: &str) -> Value {
-    json!({"input":{"handle":"example","variables":null,"progress":true,
-        "task":{"image":"test","command":["sh","-c",script],"workdir":"/bin","env":["PATH=."]}}})
+    json!({"task_id":"attempt","input":{"variables":null,"progress":true,
+        "task":{"handle":"example","image":image(),"program":"sh","args":["-c",script],"workdir":"/bin","env":{"PATH":"."}}}})
 }
 
 fn report(line: &str) -> Value {
@@ -34,7 +38,7 @@ fn child_runs_in_image_directory_with_live_progress_and_separate_output() {
     assert_eq!(r["status"], "failure");
     assert_eq!(
         r["outputs"],
-        json!({"exit_code":"7","image":"test","handle":"example","stdout":"null","stderr":"warning\n"})
+        json!({"exit_code":"7","image":image(),"handle":"example","stdout":"null","stderr":"warning\n"})
     );
     assert!(lines.next().is_none() && child.wait().unwrap().success());
 }
@@ -61,7 +65,7 @@ fn drains_large_output_and_preserves_signal_failure() {
 #[test]
 fn missing_executable_fails_without_a_started_frame() {
     let mut envelope = input("");
-    envelope["input"]["task"]["command"] = json!(["/no-such-playlet-test-program"]);
+    envelope["input"]["task"]["program"] = json!("/no-such-playlet-test-program");
     let output = launcher(envelope).wait_with_output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(report(text.trim())["outputs"]["exit_code"], "-1");
@@ -71,7 +75,7 @@ fn missing_executable_fails_without_a_started_frame() {
 #[test]
 fn invalid_checkpoint_never_reports_a_successful_task() {
     let mut envelope = input("exit 0");
-    envelope["checkpoint"] = json!({"archive":"invalid!"});
+    envelope["checkpoint"] = json!({"archive":"invalid!","save":false});
     let output = launcher(envelope).wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -88,4 +92,18 @@ fn descendant_holding_pipes_cannot_block_final_report() {
     let r = report(text.lines().last().unwrap());
     assert_eq!(r["status"], "failure");
     assert_eq!(r["outputs"]["stdout"], "done\n");
+}
+
+#[test]
+fn trailing_input_is_refused_before_starting_a_child() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{} true", input("echo ran")).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
 }

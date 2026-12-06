@@ -13,13 +13,14 @@ members = ["examples/app", "guest"]
 
 [features]
 default = ["executor"]
-executor = ["dep:base64", "dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
+executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
+base64 = "0.22"
 anyhow = "1"
+oci-spec = { version = "0.10", default-features = false, features = ["distribution"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 openshell-policy-schema = { optional = true, git = "https://github.com/NVIDIA/OpenShell.git", rev = "2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2" }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }

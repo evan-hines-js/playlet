@@ -24,16 +24,24 @@ pub fn validate_policy(policy: &Value) -> Result<()> {
 }
 
 impl Constraints {
+    pub(crate) fn combine(mut self, other: Self) -> Result<Self> {
+        crate::policy::extend_checks(&mut self.labels, other.labels)?;
+        self.expires_at = self.expires_at.into_iter().chain(other.expires_at).min();
+        self.policies.extend(other.policies);
+        Ok(self)
+    }
+
     pub fn apply(&self, base: &mut Value) -> Result<()> {
         // Intersect complete network rules. A selected rule must already be
         // permitted by the operator, including all endpoint and binary restrictions.
-        let original = base.clone();
+        let mut narrowed = base.clone();
         for (name, policy) in &self.policies {
             validate_policy(policy)?;
             for (key, requested) in policy.as_object().unwrap() {
-                enforce_section(base, &original, name, key, requested)?;
+                enforce_section(&mut narrowed, base, name, key, requested)?;
             }
         }
+        *base = narrowed;
         Ok(())
     }
 }

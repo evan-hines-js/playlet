@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::time::timeout;
 
-use crate::Input;
+use playlet::protocol::{ImageInput, PROGRESS, STARTED};
 
 #[derive(Default)]
 pub struct Capture {
@@ -44,7 +44,6 @@ async fn forward_progress(
     mut reader: impl AsyncRead + Unpin,
     mut out: impl Write,
 ) -> io::Result<()> {
-    const PREFIX: &[u8] = b"PLAYLET_PROGRESS ";
     let mut remaining = 384 << 10;
     let mut line = Vec::new();
     let mut oversized = false;
@@ -62,9 +61,9 @@ async fn forward_progress(
             if !part.ends_with(b"\n") {
                 continue;
             }
-            let size = PREFIX.len() + line.len();
+            let size = PROGRESS.len() + line.len();
             if !oversized && size <= remaining {
-                out.write_all(PREFIX)?;
+                out.write_all(PROGRESS.as_bytes())?;
                 out.write_all(&line)?;
                 out.flush()?;
                 remaining -= size;
@@ -76,23 +75,19 @@ async fn forward_progress(
 }
 
 pub async fn execute(
-    input: &Input,
+    input: &ImageInput,
     stdout: &mut Capture,
     stderr: &mut Capture,
 ) -> Result<ExitStatus> {
-    let t = &input.task;
-    t.validate()?;
-    let (exe, args) = t.command.split_first().context("image has no command")?;
-    let mut cmd = Command::new(exe);
-    cmd.arg0(exe)
-        .args(args)
+    let t = input.task.spec();
+    let mut cmd = Command::new(&t.program);
+    cmd.arg0(&t.program)
+        .args(&t.args)
+        .envs(&t.env)
         .current_dir(&t.workdir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (name, value) in t.env.iter().filter_map(|entry| entry.split_once('=')) {
-        cmd.env(name, value);
-    }
     let progress = if input.progress {
         let (write, read) = pipe::pipe()?;
         cmd.fd_mappings(vec![FdMapping {
@@ -107,7 +102,7 @@ pub async fn execute(
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()?;
-    writeln!(io::stdout().lock(), "PLAYLET_STARTED")?;
+    writeln!(io::stdout().lock(), "{STARTED}")?;
     let mut stdin = child.stdin.take().context("missing child stdin")?;
     let out = child.stdout.take().context("missing child stdout")?;
     let err = child.stderr.take().context("missing child stderr")?;

@@ -1,6 +1,8 @@
 //! Run finite tasks in policy-governed OpenShell sandboxes.
 mod image_command;
-pub use image_command::ImageCommand;
+pub use image_command::{CommandSpec, ImageCommand, PinnedImage};
+pub mod protocol;
+pub use protocol::CheckpointArchive;
 mod task;
 pub use task::{Outputs, Report};
 
@@ -19,4 +21,4 @@ pub mod policy;
 #[cfg(feature = "executor")]
 mod sandbox;
 #[cfg(feature = "executor")]
-pub use executor::{ExecutionError, ExecutionOutput, Executor, Workspace};
+pub use executor::{ExecutionError, ExecutionOutput, Executor, Invocation, RunError, Workspace};

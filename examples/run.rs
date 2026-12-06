@@ -1,6 +1,6 @@
 //! Execute one policy-admitted service using JSON read from standard input.
 use anyhow::{Context, Result, anyhow};
-use playlet::{Executor, policy::Governance};
+use playlet::{Executor, Invocation, policy::Governance};
 use std::{env, fs::File, io, num::NonZeroU32, path::PathBuf};
 
 #[tokio::main]
@@ -19,8 +19,12 @@ async fn main() -> Result<()> {
     )?;
     let input = serde_json::from_reader(io::stdin().lock()).context("read JSON task input")?;
     let result = executor
-        .execute(&service, &task_id, &input, |s| eprintln!("{s}"))
-        .await?;
+        .attempt()
+        .execute(&service, &task_id, Invocation::Service(&input), |s| {
+            eprintln!("{s}")
+        })
+        .await?
+        .report;
     println!("{}", serde_json::to_string(&result)?);
     if let Some(message) = result.failure_message() {
         anyhow::bail!("{message}");

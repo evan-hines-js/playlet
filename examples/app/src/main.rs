@@ -1,20 +1,22 @@
 //! A host application submits a message and reads the sandbox result.
 use anyhow::{Context, Result, bail};
-use playlet::Executor;
+use playlet::{Executor, Invocation};
 use serde_json::{Value, json};
 use std::{env, num::NonZeroU32};
 
 async fn echo_message(executor: &Executor, request_id: &str, message: &str) -> Result<String> {
     let report = executor
+        .attempt()
         .execute(
             "echo",
             request_id,
-            &json!({ "message": message }),
+            Invocation::Service(&json!({ "message": message })),
             |event| {
                 eprintln!("{event}");
             },
         )
-        .await?;
+        .await?
+        .report;
     if let Some(error) = report.failure_message() {
         bail!("echo service failed: {error}");
     }

@@ -1,5 +1,5 @@
 #![cfg(all(unix, feature = "executor"))]
-use playlet::{ExecutionError, Executor};
+use playlet::{ExecutionError, Executor, Invocation};
 use serde_json::json;
 use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt};
 
@@ -14,7 +14,12 @@ fn fixture() -> (tempfile::TempDir, Executor) {
     spec["workers"]["demo"]["labels"] = json!({"env":"prod"});
     spec["policies"]["private"] =
         json!({"selector":{"scope":"private"},"requires":{"/providers":[]}});
-    let policy = serde_json::from_value(spec).unwrap();
+    spec["workers"]["demo"]["sandbox"]["tasks"]["report"] =
+        json!({"program":"/bin/cat","output":"report"});
+    let policy = serde_json::from_value::<playlet::policy::Governance>(spec)
+        .unwrap()
+        .for_worker("demo")
+        .unwrap();
     let executor = Executor::new(policy, "demo".into(), NonZeroU32::new(10).unwrap(), cli).unwrap();
     (dir, executor)
 }
@@ -24,15 +29,19 @@ async fn standalone_host_runs_only_an_admitted_service_and_releases_it() {
     let (dir, executor) = fixture();
     let input = json!({"message":"hello"});
     assert!(matches!(
-        executor.execute("missing", "t1", &input, |_| {}).await,
+        executor
+            .attempt()
+            .execute("missing", "t1", Invocation::Service(&input), |_| {})
+            .await,
         Err(ExecutionError::Refused(_))
     ));
     assert!(!dir.path().join("calls").exists());
     let report = executor
-        .execute("echo", "t1", &input, |_| {})
+        .attempt()
+        .execute("echo", "t1", Invocation::Service(&input), |_| {})
         .await
         .unwrap();
-    let body: serde_json::Value = serde_json::from_str(&report.outputs()["result"]).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&report.report.outputs()["result"]).unwrap();
     assert_eq!(body, json!({"task_id":"t1","input":input}));
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
@@ -49,19 +58,26 @@ async fn invocation_labels_cannot_impersonate_an_operator_profile() {
             .constrained(playlet::constraints::Constraints {
                 labels: [(key.into(), value.into())].into(),
                 ..Default::default()
-            });
+            })
+            .unwrap();
         assert!(matches!(
-            bound.execute("echo", "refused", &json!({}), |_| {}).await,
+            bound
+                .attempt()
+                .execute("echo", "refused", Invocation::Service(&json!({})), |_| {})
+                .await,
             Err(ExecutionError::Refused(_))
         ));
     }
     assert!(!dir.path().join("calls").exists());
-    let bound = executor.constrained(playlet::constraints::Constraints {
-        labels: [("env".into(), "prod".into()), ("build".into(), "42".into())].into(),
-        ..Default::default()
-    });
+    let bound = executor
+        .constrained(playlet::constraints::Constraints {
+            labels: [("env".into(), "prod".into()), ("build".into(), "42".into())].into(),
+            ..Default::default()
+        })
+        .unwrap();
     bound
-        .execute("echo", "ok", &json!({}), |_| {})
+        .attempt()
+        .execute("echo", "ok", Invocation::Service(&json!({})), |_| {})
         .await
         .unwrap();
     let argv = fs::read_to_string(dir.path().join("create-argv")).unwrap();
@@ -74,7 +90,10 @@ async fn panicking_observer_does_not_lose_the_result_or_cleanup() {
     let (dir, executor) = fixture();
     assert!(
         executor
-            .execute("echo", "t", &json!({}), |_| panic!("observer failed"))
+            .attempt()
+            .execute("echo", "t", Invocation::Service(&json!({})), |_| panic!(
+                "observer failed"
+            ))
             .await
             .is_ok()
     );
@@ -97,7 +116,8 @@ async fn dropping_a_caller_during_dispatch_still_releases_the_sandbox() {
     fs::write(dir.path().join("exec.sh"), "exec sleep 30").unwrap();
     let attempt = tokio::spawn(async move {
         executor
-            .execute("echo", "dropped", &json!({}), |_| {})
+            .attempt()
+            .execute("echo", "dropped", Invocation::Service(&json!({})), |_| {})
             .await
     });
     wait_for_call(dir.path(), "exec").await;
@@ -125,11 +145,14 @@ async fn cleanup_failure_preserves_an_unknown_execution_outcome() {
     let (dir, executor) = fixture();
     fs::write(dir.path().join("exec.sh"), "exit 1").unwrap();
     fs::write(dir.path().join("delete.sh"), "exit 1").unwrap();
-    let result = executor.execute("echo", "lost", &json!({}), |_| {}).await;
+    let result = executor
+        .attempt()
+        .execute("echo", "lost", Invocation::Service(&json!({})), |_| {})
+        .await;
     let Err(ExecutionError::Cleanup { outcome, .. }) = result else {
         panic!("{result:?}")
     };
-    assert!(matches!(*outcome, Err(ExecutionError::Unconfirmed(_))));
+    assert!(matches!(*outcome, Err(playlet::RunError::Unconfirmed(_))));
 }
 
 #[tokio::test]
@@ -145,13 +168,16 @@ async fn blocked_progress_observer_cannot_hold_the_deletion_request() {
     .unwrap();
     let marker = dir.path().join("observer");
     let input = json!({});
-    let run = executor.execute("echo", "blocked", &input, move |_| {
-        fs::write(&marker, b"ready").unwrap();
-        let _ = waiting
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(10));
-    });
+    let run =
+        executor
+            .attempt()
+            .execute("echo", "blocked", Invocation::Service(&input), move |_| {
+                fs::write(&marker, b"ready").unwrap();
+                let _ = waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+            });
     let result = tokio::time::timeout(Duration::from_secs(5), run).await;
     let _ = resume.send(());
     assert!(result.unwrap().is_ok());
@@ -159,4 +185,56 @@ async fn blocked_progress_observer_cannot_hold_the_deletion_request() {
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "create\nexec\ndelete\n"
     );
+}
+
+#[tokio::test]
+async fn progress_frames_and_terminal_report_survive_the_same_stream() {
+    let (dir, executor) = fixture();
+    let frames = r#"echo 'PLAYLET_PROGRESS building'
+echo '{"status":"success","outputs":{},"data":{"exit":0}}'"#;
+    fs::write(dir.path().join("exec.sh"), frames).unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let result = executor
+        .attempt()
+        .execute(
+            "report",
+            "job",
+            Invocation::Service(&json!({"request":42})),
+            move |event| {
+                if event.starts_with("Workload progress ") {
+                    let _ = events.send(event.to_owned());
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.report.data(), Some(&json!({"exit":0})));
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), received.recv())
+        .await
+        .unwrap();
+    assert_eq!(event.as_deref(), Some("Workload progress building"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\ndelete\n"
+    );
+}
+
+#[tokio::test]
+async fn adding_an_empty_restriction_keeps_the_earliest_deadline() {
+    use playlet::constraints::Constraints;
+    let (dir, executor) = fixture();
+    let expired = executor
+        .constrained(Constraints {
+            expires_at: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let run = expired
+        .constrained(Constraints::default())
+        .unwrap()
+        .attempt()
+        .execute("echo", "expired", Invocation::Service(&json!({})), |_| {})
+        .await;
+    assert!(matches!(run, Err(ExecutionError::Refused(_))));
+    assert!(!dir.path().join("calls").exists());
 }

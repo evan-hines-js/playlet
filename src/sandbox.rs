@@ -1,11 +1,11 @@
 //! OpenShell is the only execution backend. Only the admitted profile can construct argv.
-use crate::ExecutionError as Fault;
+use crate::RunError as Fault;
+use crate::protocol;
 use crate::{
     ExecutionOutput, Outputs, Report,
-    policy::{ImageSource, Launch, OutputFormat},
+    policy::{DirectSource, Launch, LaunchSource, OutputFormat},
 };
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 
 use std::{
     io::ErrorKind,
@@ -41,7 +41,14 @@ impl OpenShell {
         cmd
     }
 
-    fn create(&self, name: &str, policy: &Path, launch: &Launch, seconds: u32) -> Result<Command> {
+    fn create(
+        &self,
+        name: &str,
+        policy: &Path,
+        launch: &Launch,
+        seconds: u32,
+        source: &str,
+    ) -> Command {
         let conf = &launch.settings;
         let mut cmd = self.command("create");
         cmd.args(["--name", name, "--policy"]).arg(policy).args([
@@ -49,13 +56,7 @@ impl OpenShell {
             "--no-tty",
             "--restart-policy=never",
         ]);
-        cmd.arg(match &launch.source {
-            ImageSource::RegisteredImage => anyhow::bail!("Image slot has no pinned revision"),
-            ImageSource::StagedImage(path) => format!("--from={}", path.display()),
-            ImageSource::Image(image) => format!("--from={image}"),
-            ImageSource::Template(name) => format!("--template={name}"),
-            ImageSource::RootfsArchive(file) => format!("--from=/usr/local/share/playlet/{file}"),
-        });
+        cmd.arg(source);
         if let Some(t) = conf.provision_timeout_seconds {
             cmd.arg(format!("--timeout={}", t.get().min(seconds)));
         }
@@ -95,7 +96,7 @@ impl OpenShell {
                 cmd.arg(format!("--{flag}={k}={v}"));
             }
         }
-        if matches!(launch.source, ImageSource::StagedImage(_)) {
+        if matches!(launch.source, LaunchSource::Registered { .. }) {
             // Attach to the canonical process. OpenShell exec needs a shell in the
             // workload filesystem even when --no-login-shell is requested.
             cmd.arg("--")
@@ -112,18 +113,15 @@ impl OpenShell {
             ]);
         }
         cmd.stdout(Stdio::null());
-        Ok(cmd)
+        cmd
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
         name: &str,
-        mut launch: Launch,
+        launch: Launch,
         body: Vec<u8>,
         seconds: u32,
-        image: Option<&str>,
-        capture: bool,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ExecutionOutput, Fault> {
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
@@ -131,21 +129,29 @@ impl OpenShell {
         let bytes =
             serde_json::to_vec(&launch.settings.policy).map_err(|e| Fault::Provision(e.into()))?;
         std::fs::write(&policy, bytes).map_err(|e| Fault::Provision(e.into()))?;
-        if let Some(reference) = image {
-            progress("Preparing image filesystem");
-            let archive = dir.path().join("workload.tar.gz");
-            crate::image::stage(reference, &archive)
-                .await
-                .map_err(Fault::Provision)?;
-            launch.source = ImageSource::StagedImage(archive);
-        }
-        let mut create = self
-            .create(name, &policy, &launch, seconds)
-            .map_err(Fault::Provision)?;
-        if image.is_some() {
-            progress("Starting sandbox");
-            return image_exchange(create, body, capture, progress).await;
-        }
+        let mut create = match &launch.source {
+            LaunchSource::Registered { image, capture } => {
+                progress("Preparing image filesystem");
+                let archive = dir.path().join("workload.tar.gz");
+                crate::image::stage(image.as_str(), &archive)
+                    .await
+                    .map_err(Fault::Provision)?;
+                let source = format!("--from={}", archive.display());
+                let create = self.create(name, &policy, &launch, seconds, &source);
+                progress("Starting sandbox");
+                return image_exchange(create, body, *capture, progress).await;
+            }
+            LaunchSource::Direct(source) => {
+                let flag = match source {
+                    DirectSource::Image(image) => format!("--from={}", image.as_str()),
+                    DirectSource::Template(name) => format!("--template={name}"),
+                    DirectSource::RootfsArchive(file) => {
+                        format!("--from=/usr/local/share/playlet/{file}")
+                    }
+                };
+                self.create(name, &policy, &launch, seconds, &flag)
+            }
+        };
         let status = create
             .status()
             .await
@@ -167,7 +173,11 @@ impl OpenShell {
         ])
         .arg(&launch.entry.program)
         .args(&launch.entry.args);
-        let bytes = exchange(cmd, body, None, 1 << 20).await?;
+        let (notify, limit) = match launch.entry.output {
+            OutputFormat::Text => (None, 1 << 20),
+            OutputFormat::Report => (Some(progress), 9 << 20),
+        };
+        let bytes = exchange(cmd, body, notify, limit).await?;
         Ok(ExecutionOutput {
             report: result(launch.entry.output, bytes).map_err(Fault::Output)?,
             checkpoint: None,
@@ -195,23 +205,29 @@ async fn image_exchange(
 ) -> Result<ExecutionOutput, Fault> {
     let max = if capture { 32 << 20 } else { 1 << 20 };
     let output = exchange(cmd, body, Some(progress), max).await?;
-    let mut results = output
-        .split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"PLAYLET_RESULT "));
-    let report = match (results.next(), results.next()) {
-        (Some(line), None) => serde_json::from_slice(line).map_err(|e| Fault::Output(e.into()))?,
-        _ => {
-            return Err(Fault::Output(anyhow::anyhow!(
-                "expected one result from the image process"
-            )));
+    image_output(&output, capture).map_err(Fault::Output)
+}
+
+fn image_output(output: &[u8], capture: bool) -> Result<ExecutionOutput> {
+    let mut archive = Vec::new();
+    let mut report = None;
+    for line in output.split(|&b| b == b'\n') {
+        if let Some(frame) = line.strip_prefix(protocol::RESULT.as_bytes()) {
+            ensure!(report.is_none(), "duplicate image result");
+            report = Some(serde_json::from_slice(frame)?);
+        } else if let Some(chunk) = line.strip_prefix(protocol::STATE.as_bytes()) {
+            ensure!(capture && report.is_none(), "unexpected checkpoint frame");
+            let chunk = chunk.trim_ascii_end();
+            ensure!(!chunk.is_empty(), "empty checkpoint frame");
+            archive.extend_from_slice(chunk);
         }
-    };
-    let checkpoint = if capture {
-        Some(read_checkpoint(&output)?)
-    } else {
-        None
-    };
-    Ok(ExecutionOutput { report, checkpoint })
+    }
+    Ok(ExecutionOutput {
+        report: report.context("missing image result")?,
+        checkpoint: capture
+            .then(|| crate::CheckpointArchive::decode(&archive))
+            .transpose()?,
+    })
 }
 
 type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
@@ -233,7 +249,9 @@ async fn exchange(
 
     tokio::try_join!(
         async move {
-            match stdin.write_all(&body).await {
+            let write = stdin.write_all(&body).await;
+            drop(stdin);
+            match write {
                 Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
                 other => other,
             }
@@ -247,11 +265,13 @@ async fn exchange(
                 if count == 0 || received > max {
                     break;
                 }
-                if output[offset..].trim_ascii() == b"PLAYLET_STARTED"
+                if output[offset..].trim_ascii() == protocol::STARTED.as_bytes()
                     && let Some(notify) = progress
                 {
                     notify("Running image command");
-                } else if let Some(payload) = output[offset..].strip_prefix(b"PLAYLET_PROGRESS ")
+                    output.truncate(offset);
+                } else if let Some(payload) =
+                    output[offset..].strip_prefix(protocol::PROGRESS.as_bytes())
                     && let Some(notify) = progress
                     && let Ok(message) = std::str::from_utf8(payload.trim_ascii_end())
                 {
@@ -285,32 +305,45 @@ async fn exchange(
     Ok(output)
 }
 
-fn read_checkpoint(output: &[u8]) -> Result<Vec<u8>, Fault> {
-    use crate::executor::MAX_CHECKPOINT_BYTES;
-    let mut archive = Vec::new();
-    for chunk in output
-        .split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"PLAYLET_STATE "))
-    {
-        archive.extend_from_slice(chunk.trim_ascii_end());
-    }
-    if archive.is_empty() || archive.len() > MAX_CHECKPOINT_BYTES.div_ceil(3) * 4 {
-        return Err(Fault::Output(anyhow::anyhow!(
-            "missing or oversized workspace checkpoint"
-        )));
-    }
-    let bytes = STANDARD
-        .decode(archive)
-        .map_err(|e| Fault::Output(e.into()))?;
-    if bytes.len() > MAX_CHECKPOINT_BYTES {
-        return Err(Fault::Output(anyhow::anyhow!("workspace exceeds 20 MiB")));
-    }
-    Ok(bytes)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_frame_histories_accept_exactly_one_terminal_result() {
+        // Three-byte chunks concatenate without padding.
+        for len in 0..=4 {
+            for bits in 0..1usize << len {
+                check_frame_history(len, bits);
+            }
+        }
+    }
+
+    fn check_frame_history(len: usize, bits: usize) {
+        let result = "PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}";
+        let frames: Vec<_> = (0..len)
+            .map(|i| {
+                if bits & (1 << i) == 0 {
+                    result
+                } else {
+                    "PLAYLET_STATE bmV3"
+                }
+            })
+            .collect();
+        let stream = frames.join("\n");
+        let complete =
+            frames.last() == Some(&result) && frames.iter().filter(|&&f| f == result).count() == 1;
+        assert_eq!(
+            image_output(stream.as_bytes(), false).is_ok(),
+            complete && len == 1,
+            "{stream}"
+        );
+        assert_eq!(
+            image_output(stream.as_bytes(), true).is_ok(),
+            complete && len > 1,
+            "{stream}"
+        );
+    }
 
     #[tokio::test]
     async fn progress_cannot_hide_a_truncated_transfer() {
