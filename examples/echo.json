@@ -3,9 +3,38 @@
     "demo": {
       "labels": {},
       "sandbox": {
-        "source": {"template": "default"},
-        "policy": {"version": 1},
-        "tasks": {"echo": {"program": "/bin/cat", "output": "text"}}
+        "source": {
+          "image": "nvcr.io/nvidia/base/ubuntu@sha256:8b39ffabffe34dbd03644f0d92e82587681bca5ced1cf762a9c9d6523e177b17"
+        },
+        "policy": {
+          "version": 1,
+          "filesystem_policy": {
+            "include_workdir": true,
+            "read_only": [
+              "/bin",
+              "/usr",
+              "/lib",
+              "/lib64",
+              "/etc",
+              "/proc/self"
+            ],
+            "read_write": [
+              "/tmp",
+              "/sandbox",
+              "/dev/null"
+            ]
+          },
+          "network_policies": {},
+          "landlock": {
+            "compatibility": "hard_requirement"
+          }
+        },
+        "tasks": {
+          "echo": {
+            "program": "/bin/cat",
+            "output": "text"
+          }
+        }
       }
     }
   },

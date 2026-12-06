@@ -2,9 +2,25 @@
 
 Playlet runs a finite task in an OpenShell sandbox. A trusted host selects a service from an operator-owned profile. The profile supplies the executable, image or template, policy and providers. The caller supplies a task ID and JSON input. Playlet checks admission on each invocation, emits lifecycle progress, returns a typed report and requests sandbox deletion.
 
+## Run with libkrun
+
+Playlet includes the OpenShell VM driver as an optional Git submodule pinned to OpenShell v0.1.11. The driver boots each sandbox in a libkrun microVM. Use an existing OpenShell gateway or start the included development runtime on a Linux host with KVM or a Mac with Hypervisor.framework.
+
+With the OpenShell CLI, `mise`, and the upstream build prerequisites installed, run the following from the Playlet checkout. The first run fetches the submodule, stages libkrun and its guest kernel, builds the gateway and selects `playlet-vm` as the active CLI gateway. Leave that terminal running. [VM driver prerequisites](https://github.com/NVIDIA/OpenShell/blob/2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2/crates/openshell-driver-vm/README.md#prerequisites)
+
+```sh
+make vm
+```
+
+In another terminal, use `jq` and the Rust toolchain in `rust-toolchain.toml` to check the driver and run a real echo task. The check succeeds when the sandbox returns the expected input and Playlet receives the deletion acknowledgement.
+
+```sh
+OPENSHELL_GATEWAY=playlet-vm make check-vm
+```
+
 ## Run a service
 
-Install the Rust toolchain in `rust-toolchain.toml` and configure the OpenShell CLI to reach your gateway. The example selects a gateway template named `default` containing `/bin/cat`. Set `source.template` in the example to the corresponding template on your gateway.
+Install the Rust toolchain in `rust-toolchain.toml` and configure the OpenShell CLI to reach your gateway. The example runs `/bin/cat` from a digest-pinned Ubuntu image with an empty network policy. Your gateway needs access to that image. To use an existing gateway template instead, set `source` to `{"template":"your-template"}` in `examples/echo.json`.
 
 ```sh
 printf '%s\n' '{"message":"hello"}' | cargo run --locked --example run -- examples/echo.json demo echo task-1
@@ -37,14 +53,12 @@ The customer executable receives the JSON in `variables` on stdin. Its exit code
 
 This path uses `crane` to export a Linux amd64 filesystem. Build `tools/image-rootfs.go` for the host and `guest/task.go` as a static Linux amd64 binary. Set `PLAYLET_ROOTFS_TOOL`, `PLAYLET_GUEST_LAUNCHER` and optionally `PLAYLET_CRANE` to their installed paths.
 
-## Workflow engines
+## Future Kubernetes CRI support
 
-The core builds independently of Hackman, Niro and Pledge. The [Niro adapter](adapters/niro) binds service-node variables, implements Niro's worker interface, and maps a sandbox result to the engine's completion, refusal, failure or uncertain outcome. To build the adapter, put the Pledge checkout next to Playlet at `../pledge` using the revision in `adapters/niro/pledge.rev`. A [workflow](examples/document-review.bpmn) and [integration test](adapters/niro/tests/mixed_workflow.rs) exercise a sandboxed task alongside native and human steps.
-
-This repository exposes a task executor. A Kubernetes CRI endpoint would also need pod and container lifecycle operations, image service, streaming endpoints, and kubelet integration. The earlier node-runtime prototype lives in the source project's history at `a04fe05`.
+Playlet currently runs finite tasks. A future Kubernetes Container Runtime Interface (CRI) implementation could reuse its OpenShell policy checks, image preparation and sandbox lifecycle. For kubelet to use Playlet as a runtime, it would also need CRI runtime and image services, durable pod and container state, and support for logs, exec, attach and port forwarding.
 
 ## Verification
 
-`make check` exercises the standalone library and the filesystem helper. `make check-niro` exercises the workflow adapter with the Pledge checkout present.
+Run `make check` to check formatting, lint the Rust code and run the executor and filesystem helper tests.
 
 Licensed under [Apache-2.0](LICENSE).
