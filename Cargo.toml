@@ -9,13 +9,14 @@ exclude = ["/runtime", "/examples/app"]
 
 [workspace]
 resolver = "3"
-members = ["examples/app"]
+members = ["examples/app", "guest"]
 
 [features]
 default = ["executor"]
-executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
+executor = ["dep:base64", "dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

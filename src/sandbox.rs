@@ -1,10 +1,11 @@
 //! OpenShell is the only execution backend. Only the admitted profile can construct argv.
 use crate::ExecutionError as Fault;
 use crate::{
-    Outputs, Report,
+    ExecutionOutput, Outputs, Report,
     policy::{ImageSource, Launch, OutputFormat},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 use std::{
     io::ErrorKind,
@@ -30,19 +31,7 @@ fn result(format: OutputFormat, bytes: Vec<u8>) -> Result<Report> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Checkpoint {
-    pub data: std::sync::Arc<std::sync::Mutex<String>>,
-    pub save: bool,
-}
 impl OpenShell {
-    pub(crate) fn sandbox_name() -> String {
-        // OpenShell accepts routable names up to 19 bytes. Allocate the name
-        // before provisioning so cancellation can still request deletion.
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        format!("pl-{}", &id[16..])
-    }
-
     fn command(&self, operation: &str) -> Command {
         let mut cmd = Command::new(&self.0);
         cmd.kill_on_drop(true)
@@ -111,6 +100,7 @@ impl OpenShell {
             // workload filesystem even when --no-login-shell is requested.
             cmd.arg("--")
                 .arg(&launch.entry.program)
+                .args(&launch.entry.args)
                 .stderr(Stdio::inherit());
         } else {
             cmd.args([
@@ -133,9 +123,9 @@ impl OpenShell {
         body: Vec<u8>,
         seconds: u32,
         image: Option<&str>,
-        checkpoint: Option<&Checkpoint>,
+        capture: bool,
         progress: &(dyn Fn(&str) + Send + Sync),
-    ) -> Result<Report, Fault> {
+    ) -> Result<ExecutionOutput, Fault> {
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
         let policy = dir.path().join("policy.json");
         let bytes =
@@ -154,35 +144,7 @@ impl OpenShell {
             .map_err(Fault::Provision)?;
         if image.is_some() {
             progress("Starting sandbox");
-            let body = if let Some(c) = checkpoint {
-                let mut envelope: serde_json::Value =
-                    serde_json::from_slice(&body).map_err(|e| Fault::Dispatch(e.into()))?;
-                envelope["checkpoint"] = serde_json::json!({"save":c.save,"archive":std::mem::take(&mut *c.data.lock().unwrap())});
-                serde_json::to_vec(&envelope).map_err(|e| Fault::Dispatch(e.into()))?
-            } else {
-                body
-            };
-            let save = checkpoint.is_some_and(|c| c.save);
-            let output = exchange(
-                create,
-                body,
-                Some(progress),
-                if save { 32 << 20 } else { 1 << 20 },
-            )
-            .await?;
-            if let Some(c) = checkpoint.filter(|c| c.save) {
-                c.capture(&output)?;
-            }
-            let report = output
-                .split(|b| *b == b'\n')
-                .filter_map(|line| line.strip_prefix(b"PLAYLET_RESULT "))
-                .collect::<Vec<_>>();
-            if let [line] = report.as_slice() {
-                return serde_json::from_slice(line).map_err(|e| Fault::Output(e.into()));
-            }
-            return Err(Fault::Output(anyhow::anyhow!(
-                "Expected one result from the image process"
-            )));
+            return image_exchange(create, body, capture, progress).await;
         }
         let status = create
             .status()
@@ -206,18 +168,50 @@ impl OpenShell {
         .arg(&launch.entry.program)
         .args(&launch.entry.args);
         let bytes = exchange(cmd, body, None, 1 << 20).await?;
-        result(launch.entry.output, bytes).map_err(Fault::Output)
+        Ok(ExecutionOutput {
+            report: result(launch.entry.output, bytes).map_err(Fault::Output)?,
+            checkpoint: None,
+        })
     }
 
     /// A successful CLI exit acknowledges that OpenShell owns deletion, including pending cleanup.
-    pub async fn request_deletion(&self, name: &str) -> bool {
+    pub async fn request_deletion(&self, name: &str) -> Result<()> {
         let mut delete = self.command("delete");
         delete.arg(name).stdout(Stdio::null());
-        matches!(
-            tokio::time::timeout(Duration::from_secs(30), delete.status()).await,
-            Ok(Ok(status)) if status.success()
-        )
+        let status = tokio::time::timeout(Duration::from_secs(30), delete.status())
+            .await
+            .context("OpenShell delete timed out")?
+            .context("run OpenShell delete")?;
+        ensure!(status.success(), "OpenShell delete exited with {status}");
+        Ok(())
     }
+}
+
+async fn image_exchange(
+    cmd: Command,
+    body: Vec<u8>,
+    capture: bool,
+    progress: Progress<'_>,
+) -> Result<ExecutionOutput, Fault> {
+    let max = if capture { 32 << 20 } else { 1 << 20 };
+    let output = exchange(cmd, body, Some(progress), max).await?;
+    let mut results = output
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"PLAYLET_RESULT "));
+    let report = match (results.next(), results.next()) {
+        (Some(line), None) => serde_json::from_slice(line).map_err(|e| Fault::Output(e.into()))?,
+        _ => {
+            return Err(Fault::Output(anyhow::anyhow!(
+                "expected one result from the image process"
+            )));
+        }
+    };
+    let checkpoint = if capture {
+        Some(read_checkpoint(&output)?)
+    } else {
+        None
+    };
+    Ok(ExecutionOutput { report, checkpoint })
 }
 
 type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
@@ -235,6 +229,7 @@ async fn exchange(
     let mut stdin = child.stdin.take().expect("configured piped stdin");
     let mut stdout = child.stdout.take().expect("configured piped stdout");
     let mut output = Vec::new();
+    let mut received = 0u64;
 
     tokio::try_join!(
         async move {
@@ -247,7 +242,9 @@ async fn exchange(
             let mut stream = BufReader::new((&mut stdout).take(max + 1));
             loop {
                 let offset = output.len();
-                if stream.read_until(b'\n', &mut output).await? == 0 {
+                let count = stream.read_until(b'\n', &mut output).await?;
+                received += count as u64;
+                if count == 0 || received > max {
                     break;
                 }
                 if output[offset..].trim_ascii() == b"PLAYLET_STARTED"
@@ -262,7 +259,7 @@ async fn exchange(
                     output.truncate(offset);
                 }
             }
-            if output.len() > max as usize {
+            if received > max {
                 // Keep draining so that a full pipe cannot hide the terminal exit.
                 tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
             }
@@ -280,7 +277,7 @@ async fn exchange(
             "OpenShell exec exited with {status}"
         )));
     }
-    if output.len() > max as usize {
+    if received > max {
         return Err(Fault::Output(anyhow::anyhow!(
             "sandbox output exceeded its transfer limit"
         )));
@@ -288,23 +285,38 @@ async fn exchange(
     Ok(output)
 }
 
-impl Checkpoint {
-    fn capture(&self, output: &[u8]) -> Result<(), Fault> {
-        let mut archive = String::new();
-        for chunk in output
-            .split(|b| *b == b'\n')
-            .filter_map(|l| l.strip_prefix(b"PLAYLET_STATE "))
-        {
-            let chunk =
-                std::str::from_utf8(chunk.trim_ascii_end()).map_err(|e| Fault::Output(e.into()))?;
-            archive.push_str(chunk);
-        }
-        if archive.is_empty() {
-            return Err(Fault::Output(anyhow::anyhow!(
-                "Runner did not produce its workspace checkpoint"
-            )));
-        }
-        *self.data.lock().unwrap() = archive;
-        Ok(())
+fn read_checkpoint(output: &[u8]) -> Result<Vec<u8>, Fault> {
+    use crate::executor::MAX_CHECKPOINT_BYTES;
+    let mut archive = Vec::new();
+    for chunk in output
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"PLAYLET_STATE "))
+    {
+        archive.extend_from_slice(chunk.trim_ascii_end());
+    }
+    if archive.is_empty() || archive.len() > MAX_CHECKPOINT_BYTES.div_ceil(3) * 4 {
+        return Err(Fault::Output(anyhow::anyhow!(
+            "missing or oversized workspace checkpoint"
+        )));
+    }
+    let bytes = STANDARD
+        .decode(archive)
+        .map_err(|e| Fault::Output(e.into()))?;
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err(Fault::Output(anyhow::anyhow!("workspace exceeds 20 MiB")));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn progress_cannot_hide_a_truncated_transfer() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'PLAYLET_PROGRESS hello\\n'; printf '%080d' 1"]);
+        let result = exchange(command, vec![], Some(&|_| {}), 64).await;
+        assert!(matches!(result, Err(Fault::Output(_))));
     }
 }

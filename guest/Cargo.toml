@@ -1,0 +1,18 @@
+[package]
+name = "playlet-task"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+playlet = { path = "..", default-features = false }
+anyhow = "1"
+base64 = "0.22"
+command-fds = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "net", "io-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"

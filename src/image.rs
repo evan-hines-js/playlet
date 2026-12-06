@@ -41,3 +41,26 @@ pub(crate) async fn stage(reference: &str, archive: &Path) -> Result<()> {
     );
     Ok(())
 }
+
+/// Check the guest protocol before performing registry or gateway I/O.
+pub(crate) fn validate_input(input: &serde_json::Value, reference: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Invocation {
+        handle: String,
+        task: crate::ImageCommand,
+        #[serde(default, rename = "progress")]
+        _progress: bool,
+    }
+    use serde::Deserialize;
+    let invocation = Invocation::deserialize(input)
+        .map_err(|_| anyhow::anyhow!("invalid image launcher input"))?;
+    ensure!(
+        invocation.handle.len() <= 64 * 1024,
+        "image handle exceeds report limit"
+    );
+    ensure!(
+        invocation.task.image == reference,
+        "launcher image differs from the registered digest"
+    );
+    invocation.task.validate()
+}

@@ -146,6 +146,10 @@ impl Admission {
             .source
             .take()
             .context("worker profile has no sandbox source")?;
+        ensure!(
+            !matches!(source, ImageSource::RegisteredImage),
+            "image slot has no pinned revision"
+        );
         Ok(Launch {
             labels: self.labels,
             settings: self.sandbox.settings,
@@ -160,6 +164,10 @@ pub(crate) struct Launch {
     pub settings: Settings,
     pub source: ImageSource,
     pub entry: Entrypoint,
+}
+
+fn valid_metadata_key(key: &str) -> bool {
+    !key.is_empty() && key.trim() == key && !key.contains(['=', '\0', '\n', '\r'])
 }
 
 fn validate_checks(checks: &Checks) -> Result<()> {
@@ -290,6 +298,10 @@ impl Specification {
                 !name.trim().is_empty() && !rule.requires.is_empty(),
                 "policy requires a name and at least one check"
             );
+            ensure!(
+                rule.selector.keys().all(|key| valid_metadata_key(key)),
+                "invalid policy selector key"
+            );
             validate_checks(&rule.requires)?;
         }
         for (id, agent) in &self.workers {
@@ -301,10 +313,7 @@ impl Specification {
                 .chain(agent.sandbox.settings.environment.keys())
                 .chain(agent.sandbox.settings.annotations.keys())
             {
-                ensure!(
-                    !key.is_empty() && !key.contains('='),
-                    "invalid metadata key"
-                );
+                ensure!(valid_metadata_key(key), "invalid metadata key");
             }
             validate_checks(&agent.additional)?;
         }
@@ -386,6 +395,30 @@ impl Governance {
             }
         }
         sandbox.validate()
+    }
+
+    pub(crate) fn launch(&self, profile: &str, service: &str, labels: &Labels) -> Result<Launch> {
+        let mut launch = self.admit(profile)?.into_launch(service)?;
+        for (key, value) in labels {
+            ensure!(
+                valid_metadata_key(key) && !value.contains(['\0', '\n', '\r']),
+                "invalid invocation label"
+            );
+            if launch.labels.get(key) == Some(value) {
+                continue;
+            }
+            ensure!(
+                !launch.labels.contains_key(key)
+                    && !self
+                        .0
+                        .policies
+                        .values()
+                        .any(|p| p.selector.contains_key(key)),
+                "invocation cannot set operator label {key}"
+            );
+            launch.labels.insert(key.clone(), value.clone());
+        }
+        Ok(launch)
     }
 
     pub(crate) fn has_worker(&self, id: &str) -> bool {

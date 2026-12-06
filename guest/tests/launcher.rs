@@ -1,0 +1,91 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+fn launcher(envelope: Value) -> std::process::Child {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{envelope}").unwrap();
+    child
+}
+
+fn input(script: &str) -> Value {
+    json!({"input":{"handle":"example","variables":null,"progress":true,
+        "task":{"image":"test","command":["sh","-c",script],"workdir":"/bin","env":["PATH=."]}}})
+}
+
+fn report(line: &str) -> Value {
+    serde_json::from_str(line.strip_prefix("PLAYLET_RESULT ").unwrap()).unwrap()
+}
+
+#[test]
+fn child_runs_in_image_directory_with_live_progress_and_separate_output() {
+    let mut child = launcher(input("echo live >&3; /bin/cat; echo warning >&2; exit 7"));
+    let mut lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
+    assert_eq!(lines.next().unwrap(), "PLAYLET_STARTED");
+    assert_eq!(lines.next().unwrap(), "PLAYLET_PROGRESS live");
+    let r = report(&lines.next().unwrap());
+    assert_eq!(r["status"], "failure");
+    assert_eq!(
+        r["outputs"],
+        json!({"exit_code":"7","image":"test","handle":"example","stdout":"null","stderr":"warning\n"})
+    );
+    assert!(lines.next().is_none() && child.wait().unwrap().success());
+}
+
+#[test]
+fn drains_large_output_and_preserves_signal_failure() {
+    let mut envelope = input(
+        "while IFS= read -r s; do :; done; i=0; while [ $i -lt 2048 ]; do printf 1234567890123456; i=$((i+1)); done; kill -TERM $$",
+    );
+    envelope["input"]["variables"] = json!("a".repeat(128 * 1024));
+    let output = launcher(envelope).wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let r = report(text.lines().last().unwrap());
+    assert_eq!(r["status"], "failure");
+    assert_eq!(r["outputs"]["exit_code"], "-1");
+    let captured = r["outputs"]["stdout"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("… [truncated]")
+        .unwrap();
+    assert_eq!(captured.len(), 16384);
+}
+
+#[test]
+fn missing_executable_fails_without_a_started_frame() {
+    let mut envelope = input("");
+    envelope["input"]["task"]["command"] = json!(["/no-such-playlet-test-program"]);
+    let output = launcher(envelope).wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(report(text.trim())["outputs"]["exit_code"], "-1");
+    assert!(output.status.success());
+}
+
+#[test]
+fn invalid_checkpoint_never_reports_a_successful_task() {
+    let mut envelope = input("exit 0");
+    envelope["checkpoint"] = json!({"archive":"invalid!"});
+    let output = launcher(envelope).wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn descendant_holding_pipes_cannot_block_final_report() {
+    let started = std::time::Instant::now();
+    let output = launcher(input("/bin/sleep 12 & echo done"))
+        .wait_with_output()
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let r = report(text.lines().last().unwrap());
+    assert_eq!(r["status"], "failure");
+    assert_eq!(r["outputs"]["stdout"], "done\n");
+}

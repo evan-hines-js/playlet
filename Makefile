@@ -1,18 +1,22 @@
 .DEFAULT_GOAL := check
-.PHONY: check image-tools vm check-vm
+.PHONY: check image-tools guest-launcher vm check-vm
 OPENSHELL_BIN ?= openshell
+CARGO_TARGET_DIR ?= target
 check: image-tools
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace --all-targets
 	go test tools/image-rootfs.go tools/image-rootfs_test.go
-	go test guest/task.go guest/task_test.go
 
 # The archive writer runs on the host. The launcher runs inside a Linux amd64 image.
-image-tools:
+image-tools: guest-launcher
 	mkdir -p target/playlet-tools
 	go build -trimpath -o target/playlet-tools/playlet-image-rootfs tools/image-rootfs.go
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o target/playlet-tools/playlet-task guest/task.go
+
+guest-launcher:
+	cargo build --locked -p playlet-task --release --target x86_64-unknown-linux-musl --target-dir "$(CARGO_TARGET_DIR)"
+	mkdir -p target/playlet-tools
+	cp "$(CARGO_TARGET_DIR)/x86_64-unknown-linux-musl/release/playlet-task" target/playlet-tools/playlet-task
 
 # Start the upstream libkrun-backed development gateway in the foreground.
 vm:
