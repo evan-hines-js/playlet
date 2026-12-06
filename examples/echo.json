@@ -1,0 +1,14 @@
+{
+  "workers": {
+    "demo": {
+      "labels": {},
+      "sandbox": {
+        "source": {"template": "default"},
+        "policy": {"version": 1},
+        "tasks": {"echo": {"program": "/bin/cat", "output": "text"}}
+      }
+    }
+  },
+  "policies": {},
+  "exceptions": []
+}

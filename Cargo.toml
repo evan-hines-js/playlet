@@ -1,0 +1,43 @@
+[package]
+name = "playlet"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Run policy-governed tasks in OpenShell sandboxes"
+readme = "README.md"
+
+[workspace]
+resolver = "3"
+exclude = ["adapters/niro"]
+
+[features]
+default = ["executor"]
+executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:thiserror"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+openshell-policy-schema = { optional = true, git = "https://github.com/NVIDIA/OpenShell.git", rev = "2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2" }
+tempfile = { version = "3", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "io-util", "sync"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[[example]]
+name = "run"
+required-features = ["executor"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "forbid"
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+debug = 0
