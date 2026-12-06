@@ -14,7 +14,28 @@ The command receives `{"task_id":"task-1","input":{"message":"hello"}}` on stdin
 
 For an embedded host, construct `playlet::Executor` from a `Governance` profile, timeout and path to OpenShell. Call `execute(service, task_id, &input, progress_callback)`. A cancelled or timed-out caller may have already produced external effects. Playlet initiates cleanup and reports uncertain outcomes when execution or deletion could not be confirmed. Reconcile effects by task ID before retrying.
 
-The optional registered-image path accepts an immutable digest and uses `crane` to export a Linux amd64 filesystem. Build `tools/image-rootfs.go` for the host and `guest/task.go` as a static Linux amd64 binary. Set `PLAYLET_ROOTFS_TOOL`, `PLAYLET_GUEST_LAUNCHER` and optionally `PLAYLET_CRANE` to their installed paths.
+### Running a customer image
+
+A host that accepts OCI images can register an immutable image digest and select the command, arguments, environment and working directory for that version. Configure its sandbox profile with `"source":"registered_image"`, a service entry that runs `/playlet-task` and a read-only filesystem policy for that executable and the image's application paths. Call `Executor::with_image` with the registered digest and application paths, then pass the launcher's input to `execute`.
+
+For example, a host running an invoice checker would assemble this input from its registration and the current workflow step.
+
+```json
+{
+  "handle": "invoice-check@1",
+  "task": {
+    "image": "<registered repository and digest>",
+    "command": ["/app/check-invoice"],
+    "env": [],
+    "workdir": "/app"
+  },
+  "variables": {"invoice_id": "inv-42"}
+}
+```
+
+The customer executable receives the JSON in `variables` on stdin. Its exit code, stdout and stderr appear in the report. Keep registration and executable selection in the trusted host when callers may supply workflow input. The host decides where to persist the report and how to resume the workflow.
+
+This path uses `crane` to export a Linux amd64 filesystem. Build `tools/image-rootfs.go` for the host and `guest/task.go` as a static Linux amd64 binary. Set `PLAYLET_ROOTFS_TOOL`, `PLAYLET_GUEST_LAUNCHER` and optionally `PLAYLET_CRANE` to their installed paths.
 
 ## Workflow engines
 
