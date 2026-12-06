@@ -1,13 +1,17 @@
 .DEFAULT_GOAL := check
-.PHONY: check check-niro vm check-vm
+.PHONY: check image-tools vm check-vm
 OPENSHELL_BIN ?= openshell
-check:
+check: image-tools
 	cargo fmt --all -- --check
-	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked --all-targets
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo test --locked --workspace --all-targets
 	go test tools/image-rootfs.go tools/image-rootfs_test.go
-check-niro:
-	cargo test --locked --manifest-path adapters/niro/Cargo.toml
+
+# The archive writer runs on the host. The launcher runs inside a Linux amd64 image.
+image-tools:
+	mkdir -p target/playlet-tools
+	go build -trimpath -o target/playlet-tools/playlet-image-rootfs tools/image-rootfs.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o target/playlet-tools/playlet-task guest/task.go
 
 # Start the upstream libkrun-backed development gateway in the foreground.
 vm:
@@ -15,6 +19,6 @@ vm:
 	cd runtime/openshell && OPENSHELL_VM_GATEWAY_NAME=playlet-vm mise run gateway:vm
 
 check-vm:
-	@"$(OPENSHELL_BIN)" gateway info -o json | jq -e 'any(.compute_drivers[]?; .name == "vm" and .capabilities.driver_name == "openshell-driver-vm")' >/dev/null || { echo "Select an OpenShell gateway with the VM driver" >&2; exit 1; }
+	@"$(OPENSHELL_BIN)" gateway info -o json | jq -se 'length == 1 and any(.[0].compute_drivers[]?; .name == "vm" and .capabilities.driver_name == "openshell-driver-vm")' >/dev/null || { echo "Select an OpenShell gateway with the VM driver" >&2; exit 1; }
 	@report=$$(printf '%s\n' '{"message":"hello"}' | cargo run --quiet --locked --example run -- examples/echo.json demo echo vm-check) && \
-	  printf '%s\n' "$$report" | jq -e 'select(.status == "success" and (.outputs.result | fromjson) == {"task_id":"vm-check","input":{"message":"hello"}})'
+	  printf '%s\n' "$$report" | jq -se 'select(length == 1) | .[0] | select(.status == "success" and (.outputs.result | fromjson) == {"task_id":"vm-check","input":{"message":"hello"}})'

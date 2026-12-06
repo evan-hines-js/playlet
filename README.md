@@ -28,9 +28,19 @@ printf '%s\n' '{"message":"hello"}' | cargo run --locked --example run -- exampl
 
 The command receives `{"task_id":"task-1","input":{"message":"hello"}}` on stdin. The example collects its stdout in `outputs.result`. For a service configured with `"output":"report"`, the executable writes a JSON report such as `{"status":"success","outputs":{"document":"receipt.pdf"}}`. Lifecycle messages go to stderr. The example exits unsuccessfully on admission, execution or task-report failure.
 
-For an embedded host, construct `playlet::Executor` from a `Governance` profile, timeout and path to OpenShell. Call `execute(service, task_id, &input, progress_callback)`. A cancelled or timed-out caller may have already produced external effects. Playlet initiates cleanup and reports uncertain outcomes when execution or deletion could not be confirmed. Reconcile effects by task ID before retrying.
+## Use Playlet in an app
 
-### Running a customer image
+The [example app](examples/app/src/main.rs) takes a request ID and a message. At startup it loads the operator's profile and creates an `Executor`. Its request handler calls `execute` with the selected service, request ID and JSON input, checks the task report, then reads the echoed message from the service output. Run it against your configured gateway from the checkout.
+
+```sh
+cargo run --locked -p playlet-example-app -- request-42 "Hello from my app"
+```
+
+The app prints `Hello from my app` on stdout. Sandbox lifecycle events go to stderr. The [app manifest](examples/app/Cargo.toml) shows how to depend on the library by path. To consume the repository from another Rust project, run `cargo add playlet --git https://github.com/evan-hines-js/playlet.git` in that project.
+
+Reuse the executor across requests. A cancelled or timed-out request may already have produced external effects. Reconcile uncertain outcomes by task ID before retrying.
+
+## Running a customer image
 
 A host that accepts OCI images can register an immutable image digest and select the command, arguments, environment and working directory for that version. Configure its sandbox profile with `"source":"registered_image"`, a service entry that runs `/playlet-task` and a read-only filesystem policy for that executable and the image's application paths. Call `Executor::with_image` with the registered digest and application paths, then pass the launcher's input to `execute`.
 
@@ -51,7 +61,15 @@ For example, a host running an invoice checker would assemble this input from it
 
 The customer executable receives the JSON in `variables` on stdin. Its exit code, stdout and stderr appear in the report. Keep registration and executable selection in the trusted host when callers may supply workflow input. The host decides where to persist the report and how to resume the workflow.
 
-This path uses `crane` to export a Linux amd64 filesystem. Build `tools/image-rootfs.go` for the host and `guest/task.go` as a static Linux amd64 binary. Set `PLAYLET_ROOTFS_TOOL`, `PLAYLET_GUEST_LAUNCHER` and optionally `PLAYLET_CRANE` to their installed paths.
+Install Go and `crane` on the host, then build and select the two helpers from this checkout. The archive writer runs on the host. The guest launcher is a static Linux amd64 executable.
+
+```sh
+make image-tools
+export PLAYLET_ROOTFS_TOOL="$PWD/target/playlet-tools/playlet-image-rootfs"
+export PLAYLET_GUEST_LAUNCHER="$PWD/target/playlet-tools/playlet-task"
+```
+
+Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installation.
 
 ## Future Kubernetes CRI support
 

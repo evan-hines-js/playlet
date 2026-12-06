@@ -5,11 +5,11 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Run policy-governed tasks in OpenShell sandboxes"
 readme = "README.md"
-exclude = ["/runtime", "/adapters"]
+exclude = ["/runtime", "/examples/app"]
 
 [workspace]
 resolver = "3"
-exclude = ["adapters/niro"]
+members = ["examples/app"]
 
 [features]
 default = ["executor"]
