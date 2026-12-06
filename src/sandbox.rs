@@ -254,6 +254,12 @@ async fn exchange(
                     && let Some(notify) = progress
                 {
                     notify("Running image command");
+                } else if let Some(payload) = output[offset..].strip_prefix(b"PLAYLET_PROGRESS ")
+                    && let Some(notify) = progress
+                    && let Ok(message) = std::str::from_utf8(payload.trim_ascii_end())
+                {
+                    notify(&format!("Workload progress {message}"));
+                    output.truncate(offset);
                 }
             }
             if output.len() > max as usize {

@@ -6,6 +6,7 @@ check: image-tools
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace --all-targets
 	go test tools/image-rootfs.go tools/image-rootfs_test.go
+	go test guest/task.go guest/task_test.go
 
 # The archive writer runs on the host. The launcher runs inside a Linux amd64 image.
 image-tools:

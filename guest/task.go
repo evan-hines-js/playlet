@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +26,7 @@ type workload struct {
 }
 type input struct {
 	Task      workload        `json:"task"`
+	Progress  bool            `json:"progress"`
 	Handle    string          `json:"handle"`
 	Variables json.RawMessage `json:"variables"`
 }
@@ -49,6 +51,28 @@ func (c *capture) text() string {
 		s += "… [truncated]"
 	}
 	return s
+}
+
+// Forward progress on a separate descriptor. The launcher owns the result and checkpoint frames.
+func forwardProgress(r io.Reader, output io.Writer) {
+	lines := bufio.NewReaderSize(r, 4096)
+	remaining := 384 << 10
+	oversized := false
+	for {
+		line, err := lines.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			oversized = true
+			continue
+		}
+		if !oversized && len(line) > 0 && err == nil && len(line)+17 <= remaining {
+			fmt.Fprintf(output, "PLAYLET_PROGRESS %s", line)
+			remaining -= len(line) + 17
+		}
+		oversized = false
+		if err != nil {
+			return
+		}
+	}
 }
 
 func execute(in input) (int, string, string, error) {
@@ -89,10 +113,35 @@ func execute(in input) (int, string, string, error) {
 	cmd.Stderr = &stderr
 	// A background child retaining the output pipes must not hold up the report.
 	cmd.WaitDelay = 2 * time.Second
+	var progressRead, progressWrite *os.File
+	var done chan struct{}
+	if in.Progress {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return -1, "", "", err
+		}
+		progressRead, progressWrite = r, w
+		cmd.ExtraFiles = []*os.File{w}
+		cmd.Env = append(os.Environ(), "PLAYLET_PROGRESS_FD=3")
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			forwardProgress(r, os.Stdout)
+		}()
+	}
 	err := cmd.Start()
+	if progressWrite != nil {
+		progressWrite.Close()
+	}
 	if err == nil {
 		fmt.Println("PLAYLET_STARTED")
 		err = cmd.Wait()
+	}
+	if progressRead != nil {
+		// A descendant may still own the descriptor after the task has exited.
+		progressRead.SetReadDeadline(time.Now().Add(2 * time.Second))
+		<-done
+		progressRead.Close()
 	}
 	if err != nil {
 		var exit *exec.ExitError

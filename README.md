@@ -59,6 +59,8 @@ For example, a host running an invoice checker would assemble this input from it
 }
 ```
 
+For live progress, set `"progress": true` alongside `handle` in the launcher input. The launcher sets `PLAYLET_PROGRESS_FD=3` for the executable. Write a newline-terminated message under 4 KiB to that descriptor to deliver it to the executor’s progress callback with a `Workload progress ` prefix. The launcher bounds progress to 384 KiB per invocation.
+
 The customer executable receives the JSON in `variables` on stdin. Its exit code, stdout and stderr appear in the report. Keep registration and executable selection in the trusted host when callers may supply workflow input. The host decides where to persist the report and how to resume the workflow.
 
 Install Go and `crane` on the host, then build and select the two helpers from this checkout. The archive writer runs on the host. The guest launcher is a static Linux amd64 executable.
