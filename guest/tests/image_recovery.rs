@@ -77,47 +77,39 @@ async fn exercise_recovery(root: &Path) {
     };
     const VALID: &str =
         "echo PLAYLET_STATE bmV3; echo 'PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}'";
-    for (script, cleanup, ok) in [
-        ("exit 1", "exit 0", false),
+    #[derive(Debug)]
+    enum Expected {
+        TransportFailure,
+        InvalidOutput,
+        Checkpoint,
+    }
+    use Expected::{Checkpoint, InvalidOutput, TransportFailure};
+    for (script, expected) in [
+        ("exit 1", TransportFailure),
         (
             "echo PLAYLET_STATE bmV3; echo 'PLAYLET_RESULT {}'",
-            "exit 0",
-            false,
+            InvalidOutput,
         ),
         (
             "echo PLAYLET_STATE '!'; echo 'PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}'",
-            "exit 0",
-            false,
+            InvalidOutput,
         ),
         (
             "echo 'PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}'; echo PLAYLET_STATE bmV3",
-            "exit 0",
-            false,
+            InvalidOutput,
         ),
-        (VALID, "exit 0", true),
+        (VALID, Checkpoint),
     ] {
         fs::write(root.join("image.sh"), script).unwrap();
-        fs::write(root.join("delete.sh"), cleanup).unwrap();
         let result = executor
             .attempt()
             .execute("echo", "resume", invocation(workspace), |_| {})
             .await;
-        if ok {
-            let output = result.unwrap();
-            assert_eq!(
-                output
-                    .checkpoint
-                    .as_ref()
-                    .map(playlet::CheckpointArchive::as_bytes),
-                Some(b"new".as_slice())
-            );
-        } else {
-            assert!(matches!(
-                result,
-                Err(ExecutionError::Run(
-                    playlet::RunError::Unconfirmed(_) | playlet::RunError::Output(_)
-                ))
-            ));
+        match (expected, result) {
+            (Checkpoint, Ok(output)) => assert_eq!(output.checkpoint.unwrap().as_bytes(), b"new"),
+            (TransportFailure, Err(ExecutionError::Run(playlet::RunError::Unconfirmed(_))))
+            | (InvalidOutput, Err(ExecutionError::Run(playlet::RunError::Output(_)))) => {}
+            (expected, actual) => panic!("script {script}: expected {expected:?}, got {actual:?}"),
         }
         let sent: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
         assert_eq!(sent["input"]["variables"], variables);

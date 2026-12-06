@@ -77,3 +77,42 @@ func TestImageArchive(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveRequiresCompleteInputWithinCumulativeBudget(t *testing.T) {
+	var image bytes.Buffer
+	tw := tar.NewWriter(&image)
+	for _, name := range []string{"first", "second"} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0444, Size: 4}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, "data"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// After the first 512-byte header, two payload bytes leave that entry incomplete.
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		input []byte
+		ok    bool
+	}{
+		{"exact total", 8, image.Bytes(), true},
+		{"one byte over total", 7, image.Bytes(), false},
+		{"interrupted export", 8, image.Bytes()[:514], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launcher, err := os.CreateTemp(t.TempDir(), "launcher")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer launcher.Close()
+			err = archive(bytes.NewReader(tc.input), io.Discard, launcher, tc.limit)
+			if (err == nil) != tc.ok {
+				t.Fatalf("expected success %v, got %v", tc.ok, err)
+			}
+		})
+	}
+}

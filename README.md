@@ -101,4 +101,10 @@ If Kubernetes becomes a caller, its CRI v1 runtime and image services belong in 
 
 Run `make check` to build the static guest, check formatting, lint the workspace and run the Rust and Go tests. The admission simulation enumerates pairs of network restrictions on either side of waiver expiry and compares full and worker-scoped governance against the same expected outcome. The gateway simulation exercises the public SDK with the native guest and injects malformed output and lost deletion acknowledgements. Use `make check-vm` with a configured OpenShell gateway for a live VM run.
 
+Run `make check-kind` for the Kubernetes end-to-end test. It creates a disposable kind cluster, installs the pinned OpenShell gateway and Agent Sandbox controller, runs the public SDK echo example, checks the returned task ID and JSON, and verifies that Kubernetes removes the workload pod and Sandbox resources before tearing down the cluster.
+
+The target prints `SKIP` when Lima is unavailable or has no running Docker instance. To configure one, run `limactl start --name=playlet-e2e --mount-none template:docker-rootful`. The test discovers the forwarded Docker socket. Set `PLAYLET_LIMA_INSTANCE` to choose a specific instance. The Linux guest needs Landlock ABI v3 or newer, which OpenShell requires even for best-effort filesystem policies.
+
+Install the host Docker CLI, kind, kubectl, Helm, jq, GNU `timeout`, and the OpenShell 0.1.11 CLI. Set `OPENSHELL_BIN` to select a CLI binary. The first run pulls public images and the controller manifest. The test removes its cluster and keeps the Lima instance running for reuse.
+
 Licensed under [Apache-2.0](LICENSE).

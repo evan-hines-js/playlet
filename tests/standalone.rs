@@ -1,9 +1,13 @@
 #![cfg(all(unix, feature = "executor"))]
-use playlet::{ExecutionError, Executor, Invocation};
-use serde_json::json;
+use playlet::{ExecutionError, Executor, Invocation, RunError};
+use serde_json::{Value, json};
 use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt};
 
 fn fixture() -> (tempfile::TempDir, Executor) {
+    fixture_with(|_| {})
+}
+
+fn fixture_with(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Executor) {
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("openshell");
     fs::write(&cli, include_bytes!("fixtures/openshell")).unwrap();
@@ -16,6 +20,7 @@ fn fixture() -> (tempfile::TempDir, Executor) {
         json!({"selector":{"scope":"private"},"requires":{"/providers":[]}});
     spec["workers"]["demo"]["sandbox"]["tasks"]["report"] =
         json!({"program":"/bin/cat","output":"report"});
+    configure(&mut spec);
     let policy = serde_json::from_value::<playlet::policy::Governance>(spec)
         .unwrap()
         .for_worker("demo")
@@ -47,6 +52,57 @@ async fn standalone_host_runs_only_an_admitted_service_and_releases_it() {
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "create\nexec\ndelete\n"
     );
+}
+
+#[tokio::test]
+async fn gateway_receives_the_narrowed_policy_and_operator_command() {
+    let (dir, executor) = fixture_with(|spec| {
+        let profile = &mut spec["workers"]["demo"];
+        profile["additional"] = json!({"/providers":[]});
+        let sandbox = &mut profile["sandbox"];
+        sandbox["providers"] = json!(["registry"]);
+        sandbox["policy"]["network_policies"] = json!({"build":{}, "publish":{}});
+        sandbox["tasks"]["echo"]["args"] = json!(["--file", "job input"]);
+        sandbox["approval_mode"] = json!("manual");
+    });
+    let executor = executor
+        .constrained(playlet::constraints::Constraints {
+            policies: vec![(
+                "job".into(),
+                json!({"version":1, "network_policies":{"build":{}}}),
+            )],
+            ..Default::default()
+        })
+        .unwrap();
+    let caller = json!({"program":"/other","args":["--override"],"providers":["registry"]});
+    executor
+        .attempt()
+        .execute("echo", "job", Invocation::Service(&caller), |_| {})
+        .await
+        .unwrap();
+
+    let root = dir.path();
+    let policy: Value =
+        serde_json::from_slice(&fs::read(root.join("policy.json")).unwrap()).unwrap();
+    assert_eq!(policy["network_policies"], json!({"build":{}}));
+    let create = fs::read_to_string(root.join("create-argv")).unwrap();
+    for flag in [
+        "--no-auto-providers",
+        "--restart-policy=never",
+        "--approval-mode=manual",
+    ] {
+        assert!(create.lines().any(|arg| arg == flag), "{flag}");
+    }
+    assert!(!create.lines().any(|arg| arg.starts_with("--provider=")));
+    let exec = fs::read_to_string(root.join("argv")).unwrap();
+    let command = exec
+        .lines()
+        .skip_while(|arg| *arg != "--")
+        .skip(1)
+        .collect::<Vec<_>>();
+    assert_eq!(command, ["/bin/cat", "--file", "job input"]);
+    let body: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
+    assert_eq!(body["input"], caller);
 }
 
 #[tokio::test]
@@ -140,19 +196,136 @@ async fn wait_for_call(root: &std::path::Path, operation: &str) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn cleanup_failure_preserves_an_unknown_execution_outcome() {
+#[derive(Debug, Clone, Copy)]
+enum Operation {
+    ProvisionFailure,
+    TransportFailure,
+    InvalidReport,
+    FailedTask,
+    SuccessfulTask,
+}
+
+async fn simulate_lifecycle(operation: Operation, deletion_acknowledged: bool) {
     let (dir, executor) = fixture();
-    fs::write(dir.path().join("exec.sh"), "exit 1").unwrap();
-    fs::write(dir.path().join("delete.sh"), "exit 1").unwrap();
-    let result = executor
-        .attempt()
-        .execute("echo", "lost", Invocation::Service(&json!({})), |_| {})
-        .await;
-    let Err(ExecutionError::Cleanup { outcome, .. }) = result else {
-        panic!("{result:?}")
+    let root = dir.path();
+    let script = match operation {
+        Operation::ProvisionFailure => {
+            fs::write(root.join("create.sh"), "exit 1").unwrap();
+            "exit 99"
+        }
+        Operation::TransportFailure => "exit 1",
+        Operation::InvalidReport => "echo '{}'",
+        Operation::FailedTask => {
+            r#"echo '{"status":"failure","message":"declined","outputs":{"attempt":"1"}}'"#
+        }
+        Operation::SuccessfulTask => r#"echo '{"status":"success","outputs":{"attempt":"1"}}'"#,
     };
-    assert!(matches!(*outcome, Err(playlet::RunError::Unconfirmed(_))));
+    fs::write(root.join("exec.sh"), script).unwrap();
+    if !deletion_acknowledged {
+        fs::write(root.join("delete.sh"), "exit 1").unwrap();
+    }
+
+    let attempt = executor.attempt();
+    let id = attempt.sandbox_id().clone();
+    let result = attempt
+        .execute("report", "job", Invocation::Service(&json!({})), |_| {})
+        .await;
+    let outcome = match (deletion_acknowledged, result) {
+        (true, Ok(output)) => Ok(output),
+        (true, Err(ExecutionError::Run(error))) => Err(error),
+        (
+            false,
+            Err(ExecutionError::Cleanup {
+                task_id,
+                sandbox,
+                outcome,
+                ..
+            }),
+        ) => {
+            assert_eq!(task_id, "job");
+            assert_eq!(sandbox, id);
+            fs::write(root.join("delete.sh"), "exit 0").unwrap();
+            executor.request_deletion(&id).await.unwrap();
+            *outcome
+        }
+        (_, result) => {
+            panic!("{operation:?}, deletion acknowledgement {deletion_acknowledged}: {result:?}")
+        }
+    };
+    match (operation, outcome) {
+        (Operation::ProvisionFailure, Err(RunError::Provision(_)))
+        | (Operation::TransportFailure, Err(RunError::Unconfirmed(_)))
+        | (Operation::InvalidReport, Err(RunError::Output(_))) => {}
+        (Operation::FailedTask | Operation::SuccessfulTask, Ok(output)) => {
+            assert_eq!(output.report.outputs()["attempt"], "1");
+            assert_eq!(
+                output.report.failure_message(),
+                matches!(operation, Operation::FailedTask).then_some("declined")
+            );
+        }
+        (_, outcome) => panic!("{operation:?}: {outcome:?}"),
+    }
+    let mut calls = vec!["create"];
+    if !matches!(operation, Operation::ProvisionFailure) {
+        calls.push("exec");
+    }
+    calls.push("delete");
+    if !deletion_acknowledged {
+        calls.push("delete");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        calls
+    );
+}
+
+#[tokio::test]
+async fn deletion_acknowledgement_preserves_each_execution_outcome() {
+    for operation in [
+        Operation::ProvisionFailure,
+        Operation::TransportFailure,
+        Operation::InvalidReport,
+        Operation::FailedTask,
+        Operation::SuccessfulTask,
+    ] {
+        for acknowledged in [true, false] {
+            simulate_lifecycle(operation, acknowledged).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn deadline_during_execution_returns_an_unknown_outcome_and_deletes_once() {
+    use tokio::time::{self, Duration};
+    let (dir, executor) = fixture();
+    fs::write(dir.path().join("exec.sh"), "exec sleep 30").unwrap();
+    let task = tokio::spawn(async move {
+        executor
+            .attempt()
+            .execute("echo", "deadline", Invocation::Service(&json!({})), |_| {})
+            .await
+    });
+    wait_for_call(dir.path(), "exec").await;
+    // Advance only after the simulated gateway has accepted dispatch. Use real
+    // time for the cleanup subprocess and the independent test watchdog.
+    time::pause();
+    time::advance(Duration::from_secs(11)).await;
+    time::resume();
+    let result = time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(ExecutionError::Run(RunError::Unconfirmed(_)))
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\ndelete\n"
+    );
 }
 
 #[tokio::test]

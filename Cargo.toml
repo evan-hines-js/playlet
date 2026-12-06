@@ -27,6 +27,9 @@ thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "io-util", "sync"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [[example]]
 name = "run"
 required-features = ["executor"]
