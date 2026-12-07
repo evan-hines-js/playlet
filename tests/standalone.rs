@@ -1,4 +1,6 @@
 #![cfg(all(unix, feature = "executor"))]
+#[path = "fixtures/supervisor.rs"]
+mod supervisor;
 use playlet::{ExecutionError, Executor, Invocation, RunError};
 use serde_json::{Value, json};
 use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt};
@@ -8,7 +10,8 @@ fn fixture() -> (tempfile::TempDir, Executor) {
 }
 
 fn fixture_with(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Executor) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    supervisor::start(dir.path());
     let cli = dir.path().join("openshell");
     fs::write(&cli, include_bytes!("fixtures/openshell")).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -102,15 +105,7 @@ async fn gateway_receives_the_narrowed_policy_and_operator_command() {
     }
     assert!(!create.lines().any(|arg| arg.starts_with("--provider=")));
     let exec = fs::read_to_string(root.join("argv")).unwrap();
-    let command = exec
-        .lines()
-        .skip_while(|arg| *arg != "--")
-        .skip(1)
-        .collect::<Vec<_>>();
-    assert!(command.ends_with(&["/bin/cat", "--file", "job input"]));
-    let deadline = command[command.len() - 4];
-    assert!(deadline.parse::<u64>().is_ok());
-    assert!(create.lines().any(|arg| arg == deadline));
+    assert_eq!(exec, "exec '/bin/cat' '--file' 'job input'");
     let body: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
     assert_eq!(body["input"], caller);
 }
@@ -220,7 +215,7 @@ async fn recovery_address_binds_every_gateway_call_and_refuses_foreign_targets()
         .await
         .unwrap();
     let targets = fs::read_to_string(dir.path().join("targets")).unwrap();
-    let expected = ["create", "exec", "delete", "delete"]
+    let expected = ["create", "get", "ssh-proxy", "delete", "delete"]
         .map(|op| format!("{op} https://gateway.local default"));
     assert_eq!(targets.lines().collect::<Vec<_>>(), expected);
 }
@@ -296,7 +291,10 @@ async fn simulate_lifecycle(operation: Operation, deletion_acknowledged: bool) {
             fs::write(root.join("create.sh"), "exit 1").unwrap();
             "exit 99"
         }
-        Operation::TransportFailure => "exit 1",
+        Operation::TransportFailure => {
+            fs::write(root.join("no-receipt"), "").unwrap();
+            "exit 1"
+        }
         Operation::InvalidReport => "echo '{}'",
         Operation::FailedTask => {
             r#"echo '{"status":"failure","message":"declined","outputs":{"attempt":"1"}}'"#
@@ -554,6 +552,7 @@ fn try_reusing_interrupted_session(
 async fn interrupted_service_command_cannot_be_followed_by_another_dispatch() {
     use tokio::time::{self, Duration};
     let (dir, executor) = fixture();
+    fs::write(dir.path().join("no-receipt"), "").unwrap();
     fs::write(dir.path().join("exec.sh"), "exec sleep 30").unwrap();
     let task = tokio::spawn(async move {
         executor
@@ -595,6 +594,71 @@ async fn a_panicking_session_host_still_releases_its_sandbox() {
         outcome,
         Err(ExecutionError::Run(RunError::Unconfirmed(_)))
     ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\ndelete\n"
+    );
+}
+
+fn resume_after_timeout(session: &mut playlet::ServiceSession) -> playlet::SessionWork<'_, String> {
+    Box::pin(async move {
+        let timeout = NonZeroU32::new(1).unwrap();
+        assert!(matches!(
+            session.execute("slow", &Value::Null, timeout).await,
+            Err(RunError::CommandTimedOut)
+        ));
+        let reply = session.execute("follow", &json!(42), timeout).await?;
+        Ok(reply.report.outputs()["result"].clone())
+    })
+}
+
+#[tokio::test]
+async fn confirmed_command_timeout_allows_the_next_command_in_the_same_workspace() {
+    let (dir, executor) = fixture();
+    fs::write(
+        dir.path().join("exec.sh"),
+        "if test -f ready; then cat input; else touch ready; exec sleep 30; fi",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        executor
+            .attempt()
+            .with_service("echo", "job", |_| {}, resume_after_timeout)
+            .await
+    });
+    wait_for_call(dir.path(), "exec").await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let reply = task.await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({"task_id":"follow", "input":42})
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\nexec\ndelete\n"
+    );
+}
+
+#[tokio::test]
+async fn foreign_host_key_cannot_receive_a_service_invocation() {
+    let (dir, executor) = fixture();
+    // Well-formed but different from the supervisor's published SHA-256 key.
+    fs::write(
+        dir.path().join("pin"),
+        "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    )
+    .unwrap();
+    let result = executor
+        .attempt()
+        .execute("echo", "test", Invocation::Service(&json!(42)), |_| {})
+        .await;
+    assert!(matches!(
+        result,
+        Err(ExecutionError::Run(RunError::Provision(_)))
+    ));
+    assert!(!dir.path().join("input").exists());
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "create\ndelete\n"

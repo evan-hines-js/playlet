@@ -13,7 +13,7 @@ members = ["examples/app", "guest"]
 
 [features]
 default = ["executor"]
-executor = ["dep:openshell-policy-schema", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:url", "dep:thiserror"]
+executor = ["dep:openshell-policy-schema", "dep:russh", "dep:tempfile", "dep:tokio", "dep:uuid", "dep:url", "dep:thiserror"]
 
 [dependencies]
 base64 = "0.22"
@@ -22,6 +22,7 @@ oci-spec = { version = "0.10", default-features = false, features = ["distributi
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 openshell-policy-schema = { optional = true, git = "https://github.com/NVIDIA/OpenShell.git", rev = "2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2" }
+russh = { version = "0.62.6", default-features = false, features = ["ring"], optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "io-util", "sync"], optional = true }

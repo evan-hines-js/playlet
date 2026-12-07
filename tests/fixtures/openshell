@@ -2,6 +2,21 @@
 # Record the real argv and stream stdin/stdout through the scripted operation.
 set -eu
 cd "$(dirname "$0")"
+if test "$1" = ssh-proxy; then
+    test "$2" = --name && test "$3" = "$(cat name)" && test "$4" = --workspace && test "$5" = "$OPENSHELL_WORKSPACE"
+    printf '%s %s %s\n' "$1" "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_WORKSPACE" >> targets
+    exec python3 -c 'import os, socket, threading
+sock = socket.socket(socket.AF_UNIX)
+sock.connect("supervisor.sock")
+def pump():
+    while data := os.read(0, 65536):
+        sock.sendall(data)
+    sock.shutdown(socket.SHUT_WR)
+threading.Thread(target=pump, daemon=True).start()
+with os.fdopen(1, "wb", buffering=0) as out:
+    while data := sock.recv(65536):
+        out.write(data)'
+fi
 test "$1" = sandbox
 printf '%s %s %s\n' "$2" "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_WORKSPACE" >> targets
 case "$2" in
@@ -12,9 +27,9 @@ case "$2" in
             cp "$6" policy.json
             printf '%s\n' "$4" > name
             case " $* " in *" -- /playlet-task "*) cat > input; if test -f image.sh; then /bin/sh image.sh "$(tail -1 create-argv)"; else printf '%s\n' 'PLAYLET_RESULT {"status":"success","outputs":{"answer":"Test reply"}}'; fi;; esac ;;
-    exec) test "$3" = --name && test "$4" = "$(cat name)"
-          printf '%s\n' "$@" > argv
-          cat > input ;;
+    get) test "$3" = "$(cat name)"
+         printf '{"name":"%s","workspace":"%s","phase":"Ready","host_key_fingerprint":"%s"}\n' "$3" "$OPENSHELL_WORKSPACE" "$(cat pin)"
+         exit 0 ;;
     delete) test "$3" = "$(cat name)" ;;
     *) exit 2 ;;
 esac
