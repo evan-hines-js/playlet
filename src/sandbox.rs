@@ -238,7 +238,11 @@ impl Prepared {
                 drop(staging);
                 output
             }
-            Self::Service(session) => session.dispatch(body, session.deadline).await,
+            Self::Service(session) => {
+                session
+                    .dispatch(body, session.deadline, std::future::pending())
+                    .await
+            }
         }
     }
 }
@@ -290,14 +294,32 @@ impl ServiceSession {
         input: &serde_json::Value,
         timeout: std::num::NonZeroU32,
     ) -> Result<ExecutionOutput, Fault> {
+        self.execute_until(task_id, input, timeout, std::future::pending())
+            .await
+    }
+
+    /// Request termination when `cancel` resolves. Keep polling this call to receive
+    /// the supervisor's exit receipt. Dropping it leaves the outcome unconfirmed.
+    pub async fn execute_until(
+        &self,
+        task_id: &str,
+        input: &serde_json::Value,
+        timeout: std::num::NonZeroU32,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<ExecutionOutput, Fault> {
         let body = crate::Invocation::Service(input)
             .encode(task_id)
             .map_err(Fault::Dispatch)?;
         let deadline = self.deadline.limit(timeout).map_err(Fault::Dispatch)?;
-        self.dispatch(body, deadline).await
+        self.dispatch(body, deadline, cancel).await
     }
 
-    async fn dispatch(&self, body: Vec<u8>, deadline: Deadline) -> Result<ExecutionOutput, Fault> {
+    async fn dispatch(
+        &self,
+        body: Vec<u8>,
+        deadline: Deadline,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<ExecutionOutput, Fault> {
         let mut pending = {
             let mut state = self.commands.lock().unwrap();
             let CommandState::Open(active) = &mut *state else {
@@ -311,8 +333,11 @@ impl ServiceSession {
                 confirmed: false,
             }
         };
-        let output = self.run_command(&self.entry, body, deadline).await;
-        pending.confirmed = matches!(output, Ok(_) | Err(Fault::CommandTimedOut));
+        let output = self.run_command(&self.entry, body, deadline, cancel).await;
+        pending.confirmed = matches!(
+            output,
+            Ok(_) | Err(Fault::CommandTimedOut | Fault::CommandCanceled)
+        );
         output
     }
 
@@ -321,6 +346,7 @@ impl ServiceSession {
         entry: &Entrypoint,
         body: Vec<u8>,
         deadline: Deadline,
+        cancel: impl Future<Output = ()> + Send,
     ) -> Result<ExecutionOutput, Fault> {
         let (notify, limit) = match entry.output {
             OutputFormat::Text => (None, 1 << 20),
@@ -334,6 +360,7 @@ impl ServiceSession {
                 Capture::new(limit, notify),
                 deadline,
                 self.deadline,
+                cancel,
             )
             .await?;
         Ok(ExecutionOutput {

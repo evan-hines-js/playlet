@@ -590,6 +590,43 @@ async fn concurrent_commands_join_inside_one_admitted_workspace() {
 }
 
 #[tokio::test]
+async fn confirmed_cancellation_only_stops_the_requested_command() {
+    let (dir, executor) = fixture();
+    let workspace = dir.path().to_owned();
+    fs::write(
+        workspace.join("exec.sh"),
+        "if mkdir first; then exec sleep 30; fi; echo next",
+    )
+    .unwrap();
+    let result = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            move |session| {
+                Box::pin(async move {
+                    let limit = NonZeroU32::new(5).unwrap();
+                    let result = session
+                        .execute_until(
+                            "first",
+                            &Value::Null,
+                            limit,
+                            wait_for_file(&workspace, "first"),
+                        )
+                        .await;
+                    assert!(matches!(result, Err(RunError::CommandCanceled)));
+                    let next = session.execute("second", &Value::Null, limit).await?;
+                    Ok(next.report.outputs()["result"].trim().to_owned())
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "next");
+}
+
+#[tokio::test]
 async fn a_concurrent_success_cannot_reopen_a_session_after_a_lost_receipt() {
     let (dir, executor) = fixture();
     let workspace = dir.path().to_owned();

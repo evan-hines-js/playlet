@@ -101,6 +101,7 @@ impl Supervisor {
         mut output: Capture<'_>,
         deadline: Deadline,
         lifetime: Deadline,
+        cancel: impl Future<Output = ()> + Send,
     ) -> Result<Vec<u8>, RunError> {
         let setup = async {
             let mut channel = self.client.channel_open_session().await?;
@@ -126,44 +127,58 @@ impl Supervisor {
         };
         let wait = async {
             tokio::select! {
-                result = &mut receive => result,
-                sent = send => { sent?; (&mut receive).await }
-            }
-        };
-        match timeout_at(deadline.host, wait).await {
-            Ok(result) => {
-                let exit = result.map_err(RunError::Unconfirmed)?;
-                drop(receive);
-                match exit {
-                    Termination::Code(0) => output.finish(),
-                    other => Err(RunError::Output(anyhow::anyhow!(
-                        "sandbox command exited with {other:?}"
-                    ))),
+                result = &mut receive => result.map(Some),
+                sent = send => {
+                    sent?;
+                    tokio::select! {
+                        biased;
+                        result = &mut receive => result.map(Some),
+                        () = cancel => Ok(None),
+                    }
                 }
             }
-            Err(_) => {
+        };
+        let exit = match timeout_at(deadline.host, wait).await {
+            Ok(Ok(Some(exit))) => exit,
+            Ok(Err(error)) => return Err(RunError::Unconfirmed(error)),
+            interrupted => {
+                let reason = if interrupted.is_ok() {
+                    RunError::CommandCanceled
+                } else {
+                    RunError::CommandTimedOut
+                };
                 let stop = async {
                     write.signal(Sig::KILL).await?;
-                    let exit = receive.await?;
-                    ensure!(
-                        matches!(
-                            exit,
-                            Termination::Code(137) | Termination::Signal(Sig::KILL)
-                        ),
-                        "ambiguous exit after command deadline: {exit:?}"
-                    );
-                    Ok::<_, anyhow::Error>(())
+                    (&mut receive).await
                 };
                 let ack = lifetime
                     .host
                     .min(tokio::time::Instant::now() + Duration::from_secs(5));
-                timeout_at(ack, stop)
+                let exit = timeout_at(ack, stop)
                     .await
                     .context("supervisor did not confirm command termination")
                     .and_then(|result| result)
                     .map_err(RunError::Unconfirmed)?;
-                Err(RunError::CommandTimedOut)
+                match exit {
+                    Termination::Code(137) | Termination::Signal(Sig::KILL) => {
+                        return Err(reason);
+                    }
+                    // A completed command can race a host cancellation request.
+                    Termination::Code(_) if matches!(reason, RunError::CommandCanceled) => exit,
+                    other => {
+                        return Err(RunError::Unconfirmed(anyhow::anyhow!(
+                            "ambiguous exit after command termination request: {other:?}"
+                        )));
+                    }
+                }
             }
+        };
+        drop(receive);
+        match exit {
+            Termination::Code(0) => output.finish(),
+            other => Err(RunError::Output(anyhow::anyhow!(
+                "sandbox command exited with {other:?}"
+            ))),
         }
     }
 }
