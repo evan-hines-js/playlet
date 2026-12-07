@@ -507,6 +507,25 @@ impl Governance {
         self.0.workers.contains_key(id)
     }
 
+    pub(crate) fn policy_preview(&self, id: &str) -> Result<Value> {
+        let evaluated = self.evaluate(id, unix_seconds()?, None, &Default::default())?;
+        let rules: Vec<_> = evaluated
+            .receipt
+            .decisions
+            .iter()
+            .map(|(name, disposition)| {
+                let rule = &self.0.policies[name];
+                serde_json::json!({"name": name, "selector": rule.selector,
+                "fields": rule.requires.keys().collect::<Vec<_>>(),
+                "enforced": *disposition == Disposition::Enforced})
+            })
+            .collect();
+        Ok(
+            serde_json::json!({"profile": id, "labels": evaluated.labels,
+            "rules": rules, "policy": evaluated.sandbox.settings.policy}),
+        )
+    }
+
     pub fn admit(&self, id: &str) -> Result<Admission> {
         self.admit_at(id, unix_seconds()?)
     }

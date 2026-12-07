@@ -230,6 +230,13 @@ fn admission_receipt_contains_only_public_evidence() {
         sandbox["driver_config"] = json!({"key":"private-marker"});
         sandbox["policy"]["network_policies"] = json!({"private-marker":{}});
     });
+    let preview = executor.policy_preview().unwrap();
+    assert_eq!(preview["labels"]["team"], "private-marker");
+    assert_eq!(
+        preview["policy"]["network_policies"]["private-marker"],
+        json!({})
+    );
+    assert!(preview.get("environment").is_none());
     let receipt = executor.policy_assignments().unwrap();
     assert_eq!(receipt.labels()["team"], "private-marker");
     assert!(

@@ -156,6 +156,12 @@ impl Executor {
         self.governance.admit(&self.profile)
     }
 
+    /// Operator view of this profile's base OpenShell policy and matching rules.
+    /// The serialized admission receipt stays limited to the decision and expiry.
+    pub fn policy_preview(&self) -> Result<serde_json::Value> {
+        self.governance.policy_preview(&self.profile)
+    }
+
     pub fn profile(&self) -> &str {
         &self.profile
     }
