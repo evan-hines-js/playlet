@@ -497,7 +497,7 @@ async fn adding_an_empty_restriction_keeps_the_earliest_deadline() {
     let (dir, executor) = fixture();
     let expired = executor
         .constrained(Constraints {
-            expires_at: Some(1),
+            expires_at: Some(playlet::UnixSeconds::new(1)),
             ..Default::default()
         })
         .unwrap();
@@ -525,16 +525,14 @@ async fn service_session_admits_once_and_reuses_the_workspace_between_commands()
             "echo",
             "session",
             |_| {},
-            |session| {
-                Box::pin(async move {
-                    let timeout = NonZeroU32::new(2).unwrap();
-                    let a = session.execute("first", &json!(1), timeout).await?;
-                    let b = session.execute("second", &json!(2), timeout).await?;
-                    Ok((
-                        a.report.outputs()["result"].clone(),
-                        b.report.outputs()["result"].clone(),
-                    ))
-                })
+            |session| async move {
+                let timeout = NonZeroU32::new(2).unwrap();
+                let a = session.execute("first", &json!(1), timeout).await?;
+                let b = session.execute("second", &json!(2), timeout).await?;
+                Ok((
+                    a.report.outputs()["result"].clone(),
+                    b.report.outputs()["result"].clone(),
+                ))
             },
         )
         .await
@@ -572,18 +570,16 @@ async fn concurrent_commands_join_inside_one_admitted_workspace() {
             "echo",
             "session",
             |_| {},
-            |session| {
-                Box::pin(async move {
-                    let limit = NonZeroU32::new(5).unwrap();
-                    let (a, b) = tokio::try_join!(
-                        session.execute("a", &Value::Null, limit),
-                        session.execute("b", &Value::Null, limit),
-                    )?;
-                    Ok([
-                        a.report.outputs()["result"].trim().to_owned(),
-                        b.report.outputs()["result"].trim().to_owned(),
-                    ])
-                })
+            |session| async move {
+                let limit = NonZeroU32::new(5).unwrap();
+                let (a, b) = tokio::try_join!(
+                    session.execute("a", &Value::Null, limit),
+                    session.execute("b", &Value::Null, limit),
+                )?;
+                Ok([
+                    a.report.outputs()["result"].trim().to_owned(),
+                    b.report.outputs()["result"].trim().to_owned(),
+                ])
             },
         )
         .await
@@ -611,21 +607,19 @@ async fn confirmed_cancellation_only_stops_the_requested_command() {
             "echo",
             "session",
             |_| {},
-            move |session| {
-                Box::pin(async move {
-                    let limit = NonZeroU32::new(5).unwrap();
-                    let result = session
-                        .execute_until(
-                            "first",
-                            &Value::Null,
-                            limit,
-                            wait_for_file(&workspace, "first"),
-                        )
-                        .await;
-                    assert!(matches!(result, Err(RunError::CommandCanceled)));
-                    let next = session.execute("second", &Value::Null, limit).await?;
-                    Ok(next.report.outputs()["result"].trim().to_owned())
-                })
+            move |session| async move {
+                let limit = NonZeroU32::new(5).unwrap();
+                let result = session
+                    .execute_until(
+                        "first",
+                        &Value::Null,
+                        limit,
+                        wait_for_file(&workspace, "first"),
+                    )
+                    .await;
+                assert!(matches!(result, Err(RunError::CommandCanceled)));
+                let next = session.execute("second", &Value::Null, limit).await?;
+                Ok(next.report.outputs()["result"].trim().to_owned())
             },
         )
         .await
@@ -647,26 +641,35 @@ async fn a_concurrent_success_cannot_reopen_a_session_after_a_lost_receipt() {
     "#,
     )
     .unwrap();
-    let outcome = executor.attempt().with_service("echo", "session", |_| {}, move |session| {
-        Box::pin(async move {
-            let limit = NonZeroU32::new(5).unwrap();
-            let mut first = Box::pin(session.execute("first", &Value::Null, limit));
-            let mut second = Box::pin(session.execute("second", &Value::Null, limit));
-            tokio::select! {
-                result = &mut first => panic!("first finished before release: {result:?}"),
-                () = wait_for_file(&workspace, "first") => {}
-            }
-            tokio::select! {
-                result = &mut second => panic!("second finished before release: {result:?}"),
-                () = wait_for_file(&workspace, "second") => {}
-            }
-            drop(first);
-            fs::write(workspace.join("release"), "").unwrap();
-            second.await?;
-            assert!(matches!(session.execute("third", &Value::Null, limit).await, Err(RunError::Unconfirmed(_))));
-            Ok(())
-        })
-    }).await;
+    let outcome = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            move |session| async move {
+                let limit = NonZeroU32::new(5).unwrap();
+                let mut first = Box::pin(session.execute("first", &Value::Null, limit));
+                let mut second = Box::pin(session.execute("second", &Value::Null, limit));
+                tokio::select! {
+                    result = &mut first => panic!("first finished before release: {result:?}"),
+                    () = wait_for_file(&workspace, "first") => {}
+                }
+                tokio::select! {
+                    result = &mut second => panic!("second finished before release: {result:?}"),
+                    () = wait_for_file(&workspace, "second") => {}
+                }
+                drop(first);
+                fs::write(workspace.join("release"), "").unwrap();
+                second.await?;
+                assert!(matches!(
+                    session.execute("third", &Value::Null, limit).await,
+                    Err(RunError::Unconfirmed(_))
+                ));
+                Ok(())
+            },
+        )
+        .await;
     assert!(matches!(
         outcome,
         Err(ExecutionError::Run(RunError::Unconfirmed(_)))
@@ -677,20 +680,16 @@ async fn a_concurrent_success_cannot_reopen_a_session_after_a_lost_receipt() {
     );
 }
 
-fn try_reusing_interrupted_session(
-    session: &mut playlet::ServiceSession,
-) -> playlet::SessionWork<'_, ()> {
-    Box::pin(async move {
-        let timeout = NonZeroU32::new(1).unwrap();
-        for id in ["first", "second"] {
-            assert!(matches!(
-                session.execute(id, &json!(id), timeout).await,
-                Err(RunError::Unconfirmed(_))
-            ));
-        }
-        // Swallowing the errors cannot turn this into a confirmed success.
-        Ok(())
-    })
+async fn try_reusing_interrupted_session(session: playlet::ServiceSession) -> Result<(), RunError> {
+    let timeout = NonZeroU32::new(1).unwrap();
+    for id in ["first", "second"] {
+        assert!(matches!(
+            session.execute(id, &json!(id), timeout).await,
+            Err(RunError::Unconfirmed(_))
+        ));
+    }
+    // Swallowing the errors cannot turn this into a confirmed success.
+    Ok(())
 }
 
 #[tokio::test]
@@ -728,10 +727,11 @@ async fn a_panicking_session_host_still_releases_its_sandbox() {
             "echo",
             "session",
             |_| {},
-            |_| {
-                Box::pin(async {
+            |_| async {
+                if true {
                     panic!("host stopped");
-                })
+                }
+                Ok(())
             },
         )
         .await;
@@ -745,16 +745,14 @@ async fn a_panicking_session_host_still_releases_its_sandbox() {
     );
 }
 
-fn resume_after_timeout(session: &mut playlet::ServiceSession) -> playlet::SessionWork<'_, String> {
-    Box::pin(async move {
-        let timeout = NonZeroU32::new(1).unwrap();
-        assert!(matches!(
-            session.execute("slow", &Value::Null, timeout).await,
-            Err(RunError::CommandTimedOut)
-        ));
-        let reply = session.execute("follow", &json!(42), timeout).await?;
-        Ok(reply.report.outputs()["result"].clone())
-    })
+async fn resume_after_timeout(session: playlet::ServiceSession) -> Result<String, RunError> {
+    let timeout = NonZeroU32::new(1).unwrap();
+    assert!(matches!(
+        session.execute("slow", &Value::Null, timeout).await,
+        Err(RunError::CommandTimedOut)
+    ));
+    let reply = session.execute("follow", &json!(42), timeout).await?;
+    Ok(reply.report.outputs()["result"].clone())
 }
 
 #[tokio::test]
@@ -807,5 +805,34 @@ async fn foreign_host_key_cannot_receive_a_service_invocation() {
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "create\ndelete\n"
+    );
+}
+
+#[tokio::test]
+async fn a_session_kept_past_its_work_cannot_dispatch() {
+    let (dir, executor) = fixture();
+    let kept = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            |session| async move {
+                session
+                    .execute("inside", &json!(1), NonZeroU32::new(2).unwrap())
+                    .await?;
+                Ok(session)
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the session's work should succeed"));
+    // The sandbox is gone. The handle refuses before reaching the gateway.
+    assert!(matches!(
+        kept.execute("after", &json!(2), NonZeroU32::new(2).unwrap()).await,
+        Err(RunError::Dispatch(e)) if e.to_string().contains("closed")
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\ndelete\n"
     );
 }

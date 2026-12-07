@@ -1,5 +1,5 @@
 //! Count all transferred stdout, including progress records consumed by the host.
-use crate::{RunError, protocol};
+use crate::{Bytes, RunError, protocol};
 pub(crate) type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
 pub(crate) struct Capture<'a> {
@@ -10,9 +10,9 @@ pub(crate) struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    pub(crate) fn new(limit: usize, progress: Option<Progress<'a>>) -> Self {
+    pub(crate) fn new(limit: Bytes, progress: Option<Progress<'a>>) -> Self {
         Self {
-            remaining: Some(limit),
+            remaining: Some(limit.get()),
             progress,
             bytes: Vec::new(),
             line: 0,
@@ -78,7 +78,7 @@ mod tests {
     fn check_split(body: &[u8], split: usize, limit: usize) {
         let messages = Mutex::new(Vec::new());
         let observe = |s: &str| messages.lock().unwrap().push(s.to_owned());
-        let mut capture = Capture::new(limit, Some(&observe));
+        let mut capture = Capture::new(Bytes::new(limit), Some(&observe));
         capture.push(&body[..split]);
         capture.push(&body[split..]);
         let result = capture.finish();

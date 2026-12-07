@@ -27,15 +27,13 @@ async fn two_commands_share_one_admitted_sandbox() -> Result<()> {
             "previous",
             "batch",
             |_| {},
-            |session| {
-                Box::pin(async move {
-                    let timeout = NonZeroU32::new(20).unwrap();
-                    let first = session.execute("write", &json!("value"), timeout).await?;
-                    let second = session
-                        .execute("read", &json!("replacement"), timeout)
-                        .await?;
-                    Ok((first.report, second.report))
-                })
+            |session| async move {
+                let timeout = NonZeroU32::new(20).unwrap();
+                let first = session.execute("write", &json!("value"), timeout).await?;
+                let second = session
+                    .execute("read", &json!("replacement"), timeout)
+                    .await?;
+                Ok((first.report, second.report))
             },
         )
         .await?;

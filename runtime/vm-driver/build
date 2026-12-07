@@ -1,0 +1,22 @@
+#!/bin/sh
+# Build the Playlet VM driver for a runner from the staged, patched OpenShell
+# revision tracked by Playlet.
+set -eu
+[ "$#" = 1 ] || { echo "usage: build OUTPUT_BINARY" >&2; exit 2; }
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+compressed=$(CDPATH='' cd -- "${OPENSHELL_VM_RUNTIME_COMPRESSED_DIR:?set to the directory produced by the upstream VM build}" && pwd)
+for file in libkrun.so libkrunfw.so.5 openshell-vm-init openshell-sandbox openshell-supervisor umoci; do
+    [ -s "$compressed/$file.zst" ] || { echo "missing $file.zst" >&2; exit 1; }
+done
+out=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+build=$(mktemp -d)
+trap 'rm -rf -- "$build"' EXIT
+"$here/stage" "$build"
+export OPENSHELL_VM_RUNTIME_COMPRESSED_DIR="$compressed"
+# The stock launcher reports this version; the driver must match it.
+export OPENSHELL_GIT_VERSION=0.1.11
+target=${PLAYLET_ENGINE_TARGET:-x86_64-unknown-linux-gnu}
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build/target}"
+cd "$build/vm-driver"
+cargo build --locked --release --target "$target"
+install -m 0755 "$CARGO_TARGET_DIR/$target/release/openshell-driver-vm" "$out"

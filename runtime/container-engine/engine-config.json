@@ -1,0 +1,22 @@
+{
+  "ociVersion": "1.0.2",
+  "hostname": "playlet-engine",
+  "root": {"path": "rootfs", "readonly": true},
+  "process": {
+    "user": {"uid": 0, "gid": 0},
+    "args": ["/usr/local/bin/dockerd", "--host=unix:///socket/docker.sock", "--iptables=false", "--ip6tables=false", "--storage-driver=vfs"],
+    "env": ["PATH=/usr/local/sbin/.iptables-legacy:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+    "cwd": "/",
+    "capabilities": {}
+  },
+  "mounts": [
+    {"destination":"/proc","type":"proc","source":"proc"},
+    {"destination":"/dev","type":"tmpfs","source":"tmpfs"},
+    {"destination":"/sys","type":"sysfs","source":"sysfs","options":["ro","nodev","noexec","nosuid"]},
+    {"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup","options":["rw","nodev","noexec","nosuid"]},
+    {"destination":"/var/lib/docker","type":"tmpfs","source":"tmpfs"},
+    {"destination":"/run","type":"tmpfs","source":"tmpfs"},
+    {"destination":"/tmp","type":"tmpfs","source":"tmpfs"}
+  ],
+  "linux":{"namespaces":[{"type":"pid"},{"type":"network"},{"type":"ipc"},{"type":"uts"},{"type":"mount"}]}
+}

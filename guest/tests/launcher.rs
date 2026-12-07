@@ -26,7 +26,7 @@ fn image() -> String {
 }
 
 fn input(script: &str) -> Value {
-    json!({"task_id":"attempt","input":{"variables":null,"progress":true,
+    json!({"task_id":"attempt","input":{"variables":null,"progress":"forwarded",
         "task":{"handle":"example","image":image(),"program":"sh","args":["-c",script],"workdir":"/bin","env":{"PATH":"."}}}})
 }
 
@@ -83,7 +83,16 @@ fn missing_executable_fails_without_a_started_frame() {
 #[test]
 fn invalid_checkpoint_never_reports_a_successful_task() {
     let mut envelope = input("exit 0");
-    envelope["checkpoint"] = json!({"archive":"invalid!","save":false});
+    envelope["input"]["workspace"] = json!({"restore":"invalid!"});
+    let output = launcher(envelope).wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn only_image_input_can_carry_a_workspace() {
+    let mut envelope = input("exit 0");
+    envelope["checkpoint"] = json!({"restore":"b2xk"});
     let output = launcher(envelope).wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());

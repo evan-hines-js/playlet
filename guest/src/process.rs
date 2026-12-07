@@ -9,7 +9,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::time::timeout;
 
-use playlet::protocol::{ImageInput, PROGRESS, STARTED};
+use playlet::{
+    WorkloadProgress,
+    protocol::{ImageInput, PROGRESS, STARTED},
+};
+
+/// Bytes of each workload stream kept for the report.
+const STREAM_CAPTURE: usize = 16 << 10;
+/// Progress bytes forwarded per invocation, including frame prefixes.
+const PROGRESS_BUDGET: usize = 384 << 10;
+/// The longest progress line forwarded. Longer lines are dropped whole.
+const MAX_PROGRESS_LINE: usize = 4 << 10;
+/// The workload's descriptor for progress lines, named in `PLAYLET_PROGRESS_FD`.
+const PROGRESS_FD: i32 = 3;
+/// How long descendants holding the workload's pipes may delay the report.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct Capture {
@@ -25,7 +39,7 @@ impl Capture {
             if n == 0 {
                 return Ok(());
             }
-            let keep = n.min(16384 - self.bytes.len());
+            let keep = n.min(STREAM_CAPTURE - self.bytes.len());
             self.bytes.extend_from_slice(&buf[..keep]);
             self.truncated |= keep < n;
         }
@@ -44,7 +58,7 @@ async fn forward_progress(
     mut reader: impl AsyncRead + Unpin,
     mut out: impl Write,
 ) -> io::Result<()> {
-    let mut remaining = 384 << 10;
+    let mut remaining = PROGRESS_BUDGET;
     let mut line = Vec::new();
     let mut oversized = false;
     let mut buf = [0; 4096];
@@ -54,7 +68,7 @@ async fn forward_progress(
             return Ok(());
         }
         for part in buf[..n].split_inclusive(|&b| b == b'\n') {
-            oversized |= line.len() + part.len() > 4096;
+            oversized |= line.len() + part.len() > MAX_PROGRESS_LINE;
             if !oversized {
                 line.extend_from_slice(part);
             }
@@ -88,16 +102,17 @@ pub async fn execute(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let progress = if input.progress {
-        let (write, read) = pipe::pipe()?;
-        cmd.fd_mappings(vec![FdMapping {
-            parent_fd: write.into_blocking_fd()?,
-            child_fd: 3,
-        }])?;
-        cmd.env("PLAYLET_PROGRESS_FD", "3");
-        Some(read)
-    } else {
-        None
+    let progress = match input.progress {
+        WorkloadProgress::Forwarded => {
+            let (write, read) = pipe::pipe()?;
+            cmd.fd_mappings(vec![FdMapping {
+                parent_fd: write.into_blocking_fd()?,
+                child_fd: PROGRESS_FD,
+            }])?;
+            cmd.env("PLAYLET_PROGRESS_FD", PROGRESS_FD.to_string());
+            Some(read)
+        }
+        WorkloadProgress::Ignored => None,
     };
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -153,7 +168,7 @@ pub async fn execute(
             }
         )
     };
-    if let Ok(result) = timeout(Duration::from_secs(2), drain).await {
+    if let Ok(result) = timeout(DRAIN_GRACE, drain).await {
         result?;
     }
     if !io_done && status.success() {
@@ -164,7 +179,7 @@ pub async fn execute(
 
 #[cfg(test)]
 mod tests {
-    use super::forward_progress;
+    use super::{PROGRESS_BUDGET, forward_progress};
 
     #[tokio::test]
     async fn progress_frames_are_bounded_and_cannot_replace_a_result() {
@@ -178,6 +193,6 @@ mod tests {
         out.clear();
         let large = format!("{}\n", "x".repeat(500)).repeat(2000);
         forward_progress(large.as_bytes(), &mut out).await.unwrap();
-        assert!((380_000..=384 << 10).contains(&out.len()));
+        assert!((PROGRESS_BUDGET - 4096..=PROGRESS_BUDGET).contains(&out.len()));
     }
 }

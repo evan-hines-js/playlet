@@ -1,0 +1,67 @@
+#!/bin/sh
+# Called by trusted VM init before it starts the workflow supervisor.
+# Arguments are supplied by the VM driver. All engine programs come from the bootstrap.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+[ "$#" = 6 ] || { echo 'usage: start-engine ASSETS WORKSPACE SHARED STATE UID GID' >&2; exit 2; }
+assets=$1 workspace=$2 shared=$3 state=$4 uid=$5 gid=$6
+for dir in "$assets" "$workspace" "$shared" "$state"; do
+    [ -n "$dir" ] && [ "$(realpath -m -- "$dir")" = "$dir" ] && [ "$dir" != / ] || exit 2
+done
+case "$uid:$gid" in *[!0-9:]*|:*|*:) exit 2;; esac
+[ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] && [ -d "$workspace" ]
+# Exclusive state and socket directories prevent reuse of a previous job's engine.
+mkdir -m 700 -- "$state"
+mkdir -m 755 -- "$shared"
+mkdir -m 755 -- "$shared/socket"
+mkdir -m 700 -- "$shared/tmp"
+chown "$uid:$gid" -- "$shared/tmp"
+runsc=$assets/runsc
+docker=$assets/docker
+bundle=$state/bundle
+mkdir -m 700 -- "$bundle" "$state/runtime"
+# These capabilities are virtualized by gVisor. The engine receives no guest
+# devices, host networking, supervisor files, or host container runtime.
+caps='["CAP_AUDIT_WRITE","CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FOWNER","CAP_FSETID","CAP_KILL","CAP_MKNOD","CAP_NET_BIND_SERVICE","CAP_NET_ADMIN","CAP_NET_RAW","CAP_SETFCAP","CAP_SETGID","CAP_SETPCAP","CAP_SETUID","CAP_SYS_ADMIN","CAP_SYS_CHROOT","CAP_SYS_PTRACE"]'
+# The $names below are jq variables.
+# shellcheck disable=SC2016
+"$assets/jq" -e --arg root "$assets/rootfs" --arg workspace "$workspace" \
+    --arg socket "$shared/socket" --arg tmp "$shared/tmp" --argjson caps "$caps" '
+    def bind($src; $dst): {source:$src,destination:$dst,type:"bind",options:["rbind","rw","nosuid","nodev"]};
+    .root.path=$root |
+    .process.capabilities={bounding:$caps,effective:$caps,permitted:$caps} |
+    .mounts += [bind($workspace;"/sandbox"),bind($socket;"/socket"),bind($tmp;"/run/playlet-engine/tmp")]
+' "$assets/engine-config.json" > "$bundle/config.json"
+started=0
+cleanup() {
+    if [ "$started" = 0 ]; then
+        "$runsc" --root="$state/runtime" delete --force engine >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+if ! "$runsc" --root="$state/runtime" --network=none --net-raw --in-sandbox-cgroup=v2 \
+    --host-uds=create --file-access-mounts=shared run --detach --bundle "$bundle" engine \
+    > "$state/engine.log" 2>&1; then
+    tail -20 "$state/engine.log" >&2
+    exit 1
+fi
+socket=$shared/socket/docker.sock
+endpoint=unix://$socket
+engine() { "$docker" -H "$endpoint" "$@"; }
+# Boot is single-threaded with respect to workflow admission. Publish access only
+# after the engine is ready and the operator's offline images have loaded.
+attempts=30
+until [ -S "$socket" ] && engine info >/dev/null 2>&1; do
+    attempts=$((attempts - 1))
+    if [ "$attempts" = 0 ]; then tail -15 "$state/engine.log" >&2; exit 1; fi
+    sleep 1
+done
+for seed in "$assets"/images/*.tar; do
+    [ -f "$seed" ] || continue
+    engine load --input "$seed" >/dev/null
+done
+chown "0:$gid" "$socket"
+chmod 0660 "$socket"
+started=1

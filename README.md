@@ -45,15 +45,15 @@ Reuse the executor across requests. A cancelled or timed-out request may already
 When commands need a shared workspace, use `attempt.with_service`. The operator profile fixes the service and sandbox policy for that session. The host sends one input at a time and chooses the next call after inspecting the report. Each call takes a timeout bounded by the remaining sandbox lifetime.
 
 ```rust
-let reports = executor.attempt().with_service("echo", "batch-42", |_| {}, |session| {
-    Box::pin(async move {
-        let timeout = std::num::NonZeroU32::new(5).unwrap();
-        let first = session.execute("first", &serde_json::json!("one"), timeout).await?;
-        let second = session.execute("second", &serde_json::json!("two"), timeout).await?;
-        Ok((first.report, second.report))
-    })
+let reports = executor.attempt().with_service("echo", "batch-42", |_| {}, |session| async move {
+    let timeout = std::num::NonZeroU32::new(5).unwrap();
+    let first = session.execute("first", &serde_json::json!("one"), timeout).await?;
+    let second = session.execute("second", &serde_json::json!("two"), timeout).await?;
+    Ok((first.report, second.report))
 }).await?;
 ```
+
+The callback owns its `ServiceSession`. Clones share the session, so concurrent commands can run from separate tasks. The session closes when the callback returns: a handle kept past that point refuses to dispatch, and a command still running makes the outcome unconfirmed.
 
 On a command timeout, Playlet signals the foreground command over its authenticated OpenShell supervisor channel. A confirmed stop returns `RunError::CommandTimedOut` and leaves the workspace available to the host. If command dispatch loses its terminal reply, the session refuses subsequent calls. Returning from the callback, cancelling it, reaching the session deadline, or panicking triggers the same cleanup path. A different policy requires a new admission and sandbox.
 
@@ -86,12 +86,12 @@ let invocation = playlet::Invocation::Image {
     command: &registration,
     variables: Some(&variables),
     workspace: playlet::Workspace::default(),
-    progress: true,
+    progress: playlet::WorkloadProgress::Forwarded,
 };
 let output = executor.attempt().execute("check", "task-42", invocation, observe).await?;
 ```
 
-The executable receives only the serialized variables on stdin. Omitting variables gives it empty stdin. Its exit code, stdout, stderr, image digest and registration handle appear in the report. With progress enabled the launcher sets `PLAYLET_PROGRESS_FD=3`. A newline-terminated message of up to 4 KiB on that descriptor reaches the callback with a `Workload progress ` prefix. The launcher bounds progress to 384 KiB per invocation. Use the profile's OpenShell providers for supported credentials.
+The executable receives only the serialized variables on stdin. Omitting variables gives it empty stdin. Its exit code, stdout, stderr, image digest and registration handle appear in the report. With progress forwarded the launcher sets `PLAYLET_PROGRESS_FD=3`. A newline-terminated message of up to 4 KiB on that descriptor reaches the callback with a `Workload progress ` prefix. The launcher bounds progress to 384 KiB per invocation. Use the profile's OpenShell providers for supported credentials.
 
 Install Go and `crane` on the host, then build and select the two helpers from this checkout. The archive writer runs on the host. The Rust guest launcher is a static Linux amd64 executable.
 
@@ -104,6 +104,18 @@ export PLAYLET_GUEST_LAUNCHER="$PWD/target/playlet-tools/playlet-task"
 
 Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installation.
 
+## Run Docker inside a job
+
+A profile can give each sandbox its own Docker engine. Set `"container_engine": "docker"` in the profile's sandbox settings:
+
+```json
+{"sandbox": {"policy": {"version": 1}, "container_engine": "docker"}}
+```
+
+Every VM then boots a private, offline Docker daemon inside gVisor, before the workload starts. The workload gets `DOCKER_HOST` and `RUNNER_TEMP`, and read-write access to `/sandbox` and the engine's socket and temp directories. Playlet rejects profiles that override those variables or narrow those paths. Containers share the job workspace, can use private networks and service DNS, and see nothing from the host. Nothing is bind-mounted from the host. The engine bundle and the Playlet VM driver are installed by the operator. [Engine design and installation](runtime/container-engine/README.md)
+
+The engine adds about 40 seconds to each sandbox start, since a fresh daemon boots in every VM. The other sandbox settings are typed as well. `create_retry` is `"disabled"` or `{"timeout_seconds": n}`, `approval_mode` is `"manual"` or `"auto"`, and `gpu` must be positive. Values outside those types do not parse.
+
 ## Execution boundary
 
 One invocation runs one admitted service. An agent such as Claude Code or OpenCode can be that service. The trusted host owns the conversation, task identity, retry decisions and durable workspace storage. Playlet owns admission, sandbox execution, bounded progress and output, the terminal report and the deletion request.
@@ -114,9 +126,9 @@ Playlet computes an absolute UTC cutoff from the host timeout, invocation constr
 
 For Kubernetes deployments, set a maximum lifetime on the resource that owns the sandbox. The Agent Sandbox v1.0.3 controller used in the kind test supports an absolute `spec.shutdownTime` and `spec.shutdownPolicy: Delete`. An operator can set these during admission. A Pod's `activeDeadlineSeconds` independently bounds time on the node. A deadline on the calling workflow only bounds the caller. These deployment controls are configured outside the SDK. [Agent Sandbox v1.0.3 schema](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox.yaml) · [Kubernetes PodSpec](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#PodSpec)
 
-For an image invocation, pass an optional `&CheckpointArchive` in `Workspace::restore` and set `Workspace::capture` to request a replacement. Archives accept 1 byte through 20 MiB. The guest makes restored bytes available at `/tmp/playlet-restore.tgz` and reads a requested replacement from `/tmp/playlet-checkpoint.tgz`. The host can use `ExecutionOutput::checkpoint` from a completed invocation or from the outcome in a cleanup error. A default workspace starts fresh. Playlet stores no task or checkpoint records.
+For an image invocation, pass an optional `&CheckpointArchive` in `Workspace::restore` and set `Workspace::export` to `WorkspaceExport::Archive` to request a replacement. Archives accept 1 byte through 20 MiB. The guest makes restored bytes available at `/tmp/playlet-restore.tgz` and reads a requested replacement from `/tmp/playlet-checkpoint.tgz`. The host can use `ExecutionOutput::checkpoint` from a completed invocation or from the outcome in a cleanup error. A default workspace starts fresh. Playlet stores no task or checkpoint records.
 
-A job that needs a second image, such as a web server alongside a test runner, needs independently managed workloads and explicit network and volume sharing. The pinned OpenShell VM driver boots a microVM for each sandbox. Launching two sandboxes gives them separate instances of localhost. A shared-VM implementation would need backend support for multiple workload filesystems and policy enforcement within that VM. [OpenShell VM driver](runtime/openshell/crates/openshell-driver-vm/README.md)
+A job that needs a second image, such as a web server alongside a test runner, can run it with Docker inside its own VM (see [Run Docker inside a job](#run-docker-inside-a-job)). Separate sandboxes get separate VMs and separate instances of localhost, so sharing state across sandboxes needs explicitly managed network and volume sharing. [OpenShell VM driver](runtime/openshell/crates/openshell-driver-vm/README.md)
 
 If Kubernetes becomes a caller, its CRI v1 runtime and image services belong in a separate adapter crate in this repository. That adapter would own kubelet-facing identities, pod semantics, and protocol translation. Add shared workload lifecycle operations to the SDK when a second workload has a concrete consumer and a backend that can enforce its isolation.
 

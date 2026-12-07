@@ -1,6 +1,10 @@
 //! One absolute cutoff for provisioning, remote execution and the host waiter.
+use crate::UnixSeconds;
 use anyhow::{Result, ensure};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    num::NonZeroU32,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -11,13 +15,13 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    pub fn new(timeout: std::num::NonZeroU32, expires_at: Option<i64>) -> Result<Self> {
+    pub fn new(timeout: NonZeroU32, expires_at: Option<UnixSeconds>) -> Result<Self> {
         let monotonic = Instant::now();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         Self::at(now, monotonic, timeout, expires_at)
     }
 
-    pub(crate) fn limit(self, timeout: std::num::NonZeroU32) -> Result<Self> {
+    pub(crate) fn limit(self, timeout: NonZeroU32) -> Result<Self> {
         let requested = Self::new(timeout, None)?;
         let now = Instant::now();
         let host = self.host.min(requested.host);
@@ -33,13 +37,11 @@ impl Deadline {
     fn at(
         now: Duration,
         monotonic: Instant,
-        timeout: std::num::NonZeroU32,
-        expires_at: Option<i64>,
+        timeout: NonZeroU32,
+        expires_at: Option<UnixSeconds>,
     ) -> Result<Self> {
         let end = now + Duration::from_secs(timeout.get().into());
-        let end = expires_at.map_or(end, |expiry| {
-            end.min(Duration::from_secs(expiry.try_into().unwrap_or(0)))
-        });
+        let end = expires_at.map_or(end, |expiry| end.min(expiry.since_epoch()));
         let unix_ms = u64::try_from(end.as_millis())?;
         let window = Duration::from_millis(unix_ms).saturating_sub(now);
         ensure!(!window.is_zero(), "admission expired");
@@ -65,9 +67,9 @@ mod tests {
 
     fn check_cutoff(ms: u64, expiry: Option<i64>) {
         let start = Instant::now();
-        let timeout = std::num::NonZeroU32::new(2).unwrap();
+        let timeout = NonZeroU32::new(2).unwrap();
         let now = Duration::from_millis(ms);
-        let actual = Deadline::at(now, start, timeout, expiry);
+        let actual = Deadline::at(now, start, timeout, expiry.map(UnixSeconds::new));
         let end = expiry.map_or(ms + 2000, |s| (s.max(0) as u64 * 1000).min(ms + 2000));
         assert_eq!(actual.is_ok(), end > ms);
         if let Ok(deadline) = actual {

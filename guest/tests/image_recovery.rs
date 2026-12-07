@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use playlet::{ExecutionError, Executor, ImageCommand, Invocation, SandboxId, Workspace};
+use playlet::{
+    ExecutionError, Executor, ImageCommand, Invocation, SandboxId, WorkloadProgress, Workspace,
+    WorkspaceExport,
+};
 use serde_json::{Value, json};
 use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -55,7 +58,7 @@ async fn exercise_recovery(root: &Path) {
         command: &command,
         variables: Some(&variables),
         workspace,
-        progress: true,
+        progress: WorkloadProgress::Forwarded,
     };
     let executor = Executor::new(
         serde_json::from_value(policy).unwrap(),
@@ -74,7 +77,7 @@ async fn exercise_recovery(root: &Path) {
     let old = b"old".to_vec().try_into().unwrap();
     let workspace = Workspace {
         restore: Some(&old),
-        capture: true,
+        export: WorkspaceExport::Archive,
     };
     const VALID: &str =
         "echo PLAYLET_STATE bmV3; echo 'PLAYLET_RESULT {\"status\":\"success\",\"outputs\":{}}'";
@@ -115,7 +118,11 @@ async fn exercise_recovery(root: &Path) {
         let sent: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
         assert_eq!(sent["input"]["variables"], variables);
         assert_eq!(sent["input"]["task"]["program"], "/bin/cat");
-        assert_eq!(sent["checkpoint"], json!({"archive":"b2xk","save":true}));
+        assert_eq!(sent["input"]["progress"], "forwarded");
+        assert_eq!(
+            sent["input"]["workspace"],
+            json!({"restore":"b2xk","export":"archive"})
+        );
     }
     // Persist just the address before dispatch. Reconcile a dropped deletion
     // acknowledgement without dispatching the image command a second time.
@@ -166,7 +173,7 @@ async fn exercise_recovery(root: &Path) {
             command: &command,
             variables,
             workspace: Workspace::default(),
-            progress: true,
+            progress: WorkloadProgress::Forwarded,
         };
         let outcome = executor
             .attempt()
@@ -179,7 +186,8 @@ async fn exercise_recovery(root: &Path) {
         assert!(outcome.checkpoint.is_none());
     }
     let sent: Value = serde_json::from_slice(&fs::read(root.join("input")).unwrap()).unwrap();
-    assert!(sent.get("checkpoint").is_none());
+    // A fresh invocation sends no workspace at all.
+    assert!(sent["input"].get("workspace").is_none());
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     assert_eq!(calls.lines().filter(|call| *call == "delete").count(), 10);
 }

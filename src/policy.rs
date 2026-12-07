@@ -1,11 +1,19 @@
 //! Central admission runs against the fully specified OpenShell launch configuration.
+use crate::{UnixSeconds, WorkspaceExport};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{SystemTime, UNIX_EPOCH},
+    num::NonZeroU32,
 };
+
+mod container_engine;
+
+/// Where the host stages the bundled guest launcher in a registered image.
+pub(crate) const GUEST_LAUNCHER: &str = "/playlet-task";
+const MAX_SERVICE_NAME: usize = 128;
+const ROOTFS_ARCHIVE_EXTENSIONS: [&str; 3] = [".tar", ".tar.gz", ".tgz"];
 
 pub type Labels = BTreeMap<String, String>;
 pub type Checks = BTreeMap<String, Value>;
@@ -47,16 +55,45 @@ struct Sandbox {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
     pub policy: Value,
-    pub provision_timeout_seconds: Option<std::num::NonZeroU32>,
-    pub create_retry_seconds: Option<u32>,
+    pub provision_timeout_seconds: Option<NonZeroU32>,
+    pub create_retry: Option<CreateRetry>,
     pub providers: Vec<String>,
     pub environment: Labels,
     pub annotations: Labels,
     pub cpu: Option<String>,
     pub memory: Option<String>,
-    pub gpu: Option<u32>,
+    pub gpu: Option<NonZeroU32>,
     pub driver_config: Option<Value>,
-    pub approval_mode: Option<String>,
+    pub approval_mode: Option<ApprovalMode>,
+    /// The runner's private container engine the workload uses. Playlet
+    /// supplies the environment and filesystem access it needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_engine: Option<container_engine::ContainerEngine>,
+}
+
+/// How OpenShell retries a sandbox create that the gateway cannot yet place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CreateRetry {
+    Disabled,
+    TimeoutSeconds(NonZeroU32),
+}
+
+/// Who approves the sandbox's requests for access outside its policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalMode {
+    Manual,
+    Auto,
+}
+
+impl ApprovalMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 /// The profile owns argv. Workflow input is delivered exclusively on stdin.
@@ -129,7 +166,7 @@ struct Exception {
     // Bind the approval to the exact requirement that was reviewed.
     pub approved_requirement: Requirement,
     pub reason: String,
-    pub expires_at: i64,
+    pub expires_at: UnixSeconds,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -154,7 +191,7 @@ pub struct Admission {
 struct Receipt {
     profile: String,
     decisions: BTreeMap<String, Disposition>,
-    expires_at: Option<i64>,
+    expires_at: Option<UnixSeconds>,
 }
 
 impl std::fmt::Debug for Admission {
@@ -174,7 +211,7 @@ impl Admission {
         &self.receipt.profile
     }
 
-    pub fn expires_at(&self) -> Option<i64> {
+    pub fn expires_at(&self) -> Option<UnixSeconds> {
         self.receipt.expires_at
     }
 
@@ -195,14 +232,14 @@ impl Admission {
 }
 
 impl Evaluated {
-    fn into_launch(mut self, service: &str, capture: Option<bool>) -> Result<Launch> {
+    fn into_launch(mut self, service: &str, export: Option<WorkspaceExport>) -> Result<Launch> {
         let entry = self
             .sandbox
             .tasks
             .remove(service)
             .context("worker profile does not allow that service")?;
-        let source = match (self.sandbox.source, capture) {
-            (Some(ImageSource::Direct(DirectSource::Image(image))), Some(capture)) => {
+        let source = match (self.sandbox.source, export) {
+            (Some(ImageSource::Direct(DirectSource::Image(image))), Some(export)) => {
                 ensure!(
                     self.sandbox
                         .settings
@@ -211,7 +248,7 @@ impl Evaluated {
                         .is_some_and(Value::is_array),
                     "registered image service requires an operator read-only filesystem policy"
                 );
-                LaunchSource::Registered { image, capture }
+                LaunchSource::Registered { image, export }
             }
             (Some(ImageSource::Direct(source)), None) => LaunchSource::Direct(source),
             _ => anyhow::bail!("service requires a bound sandbox source"),
@@ -229,13 +266,20 @@ impl Evaluated {
 pub(crate) enum LaunchSource {
     Registered {
         image: crate::PinnedImage,
-        capture: bool,
+        export: WorkspaceExport,
     },
     Direct(DirectSource),
 }
 
+/// A trusted image registration bound to a profile's registered image slot.
+#[derive(Clone, Copy)]
+pub(crate) struct Registration<'a> {
+    pub image: &'a crate::PinnedImage,
+    pub export: WorkspaceExport,
+}
+
 pub(crate) struct Launch {
-    pub expires_at: Option<i64>,
+    pub expires_at: Option<UnixSeconds>,
     pub labels: Labels,
     pub settings: Settings,
     pub source: LaunchSource,
@@ -311,7 +355,7 @@ impl Sandbox {
         for (name, entry) in &self.tasks {
             ensure!(
                 !name.is_empty()
-                    && name.len() <= 128
+                    && name.len() <= MAX_SERVICE_NAME
                     && name
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
@@ -328,7 +372,7 @@ impl Sandbox {
             ensure!(
                 self.tasks
                     .values()
-                    .all(|entry| entry.program == "/playlet-task" && entry.args.is_empty()),
+                    .all(|entry| entry.program == GUEST_LAUNCHER && entry.args.is_empty()),
                 "registered image services require the bundled launcher"
             );
         }
@@ -338,7 +382,7 @@ impl Sandbox {
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    && [".tar", ".tar.gz", ".tgz"]
+                    && ROOTFS_ARCHIVE_EXTENSIONS
                         .iter()
                         .any(|ext| name.ends_with(ext)),
                 "select a rootfs archive from the worker image directory"
@@ -350,14 +394,6 @@ impl Sandbox {
                 .as_ref()
                 .is_none_or(Value::is_object),
             "driver configuration must be a driver-keyed object"
-        );
-        ensure!(self.settings.gpu != Some(0), "GPU count must be positive");
-        ensure!(
-            self.settings
-                .approval_mode
-                .as_deref()
-                .is_none_or(|v| matches!(v, "manual" | "auto")),
-            "invalid approval mode"
         );
         Ok(())
     }
@@ -394,7 +430,7 @@ impl Specification {
                 self.workers.contains_key(&waiver.worker)
                     && self.policies.contains_key(&waiver.policy)
                     && !waiver.reason.trim().is_empty()
-                    && waiver.expires_at > 0,
+                    && waiver.expires_at > UnixSeconds::new(0),
                 "exception requires a known worker, policy, reason and expiry"
             );
         }
@@ -405,17 +441,15 @@ impl Specification {
 impl TryFrom<Specification> for Governance {
     type Error = anyhow::Error;
 
-    fn try_from(spec: Specification) -> Result<Self> {
+    fn try_from(mut spec: Specification) -> Result<Self> {
+        // Expand profile options first, so validation and every policy
+        // decision see the configuration that will be launched.
+        for worker in spec.workers.values_mut() {
+            container_engine::provision(&mut worker.sandbox.settings)?;
+        }
         spec.validate()?;
         Ok(Self(spec))
     }
-}
-
-fn unix_seconds() -> Result<i64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_secs()
-        .try_into()?)
 }
 
 impl Governance {
@@ -469,17 +503,15 @@ impl Governance {
         profile: &str,
         service: &str,
         constraints: &crate::constraints::Constraints,
-        registration: Option<(&crate::PinnedImage, bool)>,
+        registration: Option<Registration<'_>>,
     ) -> Result<Launch> {
-        let now = unix_seconds()?;
         let admission = self.evaluate(
             profile,
-            now,
-            registration.map(|(image, _)| image),
+            UnixSeconds::now()?,
+            registration.map(|r| r.image),
             constraints,
         )?;
-        let mut launch =
-            admission.into_launch(service, registration.map(|(_, capture)| capture))?;
+        let mut launch = admission.into_launch(service, registration.map(|r| r.export))?;
         for (key, value) in &constraints.labels {
             ensure!(
                 valid_metadata_key(key) && !value.contains(['\0', '\n', '\r']),
@@ -508,7 +540,7 @@ impl Governance {
     }
 
     pub(crate) fn policy_preview(&self, id: &str) -> Result<Value> {
-        let evaluated = self.evaluate(id, unix_seconds()?, None, &Default::default())?;
+        let evaluated = self.evaluate(id, UnixSeconds::now()?, None, &Default::default())?;
         let rules: Vec<_> = evaluated
             .receipt
             .decisions
@@ -517,7 +549,7 @@ impl Governance {
                 let rule = &self.0.policies[name];
                 serde_json::json!({"name": name, "selector": rule.selector,
                 "fields": rule.requires.keys().collect::<Vec<_>>(),
-                "enforced": *disposition == Disposition::Enforced})
+                "disposition": disposition})
             })
             .collect();
         Ok(
@@ -527,10 +559,10 @@ impl Governance {
     }
 
     pub fn admit(&self, id: &str) -> Result<Admission> {
-        self.admit_at(id, unix_seconds()?)
+        self.admit_at(id, UnixSeconds::now()?)
     }
 
-    pub fn admit_at(&self, id: &str, now: i64) -> Result<Admission> {
+    pub fn admit_at(&self, id: &str, now: UnixSeconds) -> Result<Admission> {
         let evaluated = self.evaluate(id, now, None, &Default::default())?;
         Ok(Admission {
             receipt: evaluated.receipt,
@@ -547,7 +579,7 @@ impl Governance {
     fn evaluate(
         &self,
         id: &str,
-        now: i64,
+        now: UnixSeconds,
         image: Option<&crate::PinnedImage>,
         constraints: &crate::constraints::Constraints,
     ) -> Result<Evaluated> {
@@ -573,7 +605,7 @@ impl Governance {
                 "/policy/network_policies" => {
                     value.as_object().is_some_and(serde_json::Map::is_empty)
                 }
-                "/approval_mode" => value.as_str() == Some("manual"),
+                "/approval_mode" => value.as_str() == Some(ApprovalMode::Manual.as_str()),
                 _ => false,
             };
             if restrictive && let Some(field) = spec.pointer_mut(pointer) {
@@ -581,7 +613,7 @@ impl Governance {
             }
         }
         let mut decisions = BTreeMap::new();
-        let mut expires_at: Option<i64> = None;
+        let mut expires_at: Option<UnixSeconds> = None;
         for (name, rule) in &self.0.policies {
             if !rule.selects(&agent.labels) {
                 continue;
@@ -641,7 +673,54 @@ mod tests {
     }
 
     fn admit(spec: &Specification, id: &str, now: i64) -> Result<Evaluated> {
-        Governance::try_from(spec.clone())?.evaluate(id, now, None, &Default::default())
+        Governance::try_from(spec.clone())?.evaluate(
+            id,
+            UnixSeconds::new(now),
+            None,
+            &Default::default(),
+        )
+    }
+
+    #[test]
+    fn policies_govern_the_launched_container_engine_configuration() {
+        let mut spec = config();
+        let worker = spec.workers.get_mut("a").unwrap();
+        worker.sandbox.settings.container_engine = Some(container_engine::ContainerEngine::Docker);
+        worker.sandbox.settings.policy["network_policies"] = json!({});
+        let shared = json!([
+            "/sandbox",
+            "/run/playlet-engine/socket",
+            "/run/playlet-engine/tmp"
+        ]);
+        let rule = &mut spec.policies.get_mut("protected").unwrap().requires;
+        rule.insert(
+            "/policy/filesystem_policy/read_write".into(),
+            shared.clone(),
+        );
+        rule.insert(
+            "/environment/DOCKER_HOST".into(),
+            json!("unix:///run/playlet-engine/socket/docker.sock"),
+        );
+        let admitted = admit(&spec, "a", 0).unwrap();
+        assert_eq!(
+            admitted.sandbox.settings.policy["filesystem_policy"]["read_write"],
+            shared
+        );
+        // The delivered per-worker configuration round-trips unchanged.
+        let governance = Governance::try_from(spec.clone()).unwrap();
+        let reparsed: Governance =
+            serde_json::from_value(serde_json::to_value(&governance).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reparsed).unwrap(),
+            serde_json::to_value(&governance).unwrap()
+        );
+        // A rule can still forbid the engine's access outright.
+        spec.policies
+            .get_mut("protected")
+            .unwrap()
+            .requires
+            .insert("/policy/filesystem_policy/read_write".into(), json!([]));
+        assert!(admit(&spec, "a", 0).is_err());
     }
 
     fn network(mask: u8) -> Value {
@@ -669,7 +748,7 @@ mod tests {
         for now in [9, 10] {
             let expected =
                 (first | second) & !allowed == 0 && (now < 10 || intersection == allowed);
-            let admission = policy.evaluate("a", now, None, &constraints);
+            let admission = policy.evaluate("a", UnixSeconds::new(now), None, &constraints);
             assert_eq!(
                 admission.is_ok(),
                 expected,
@@ -680,7 +759,10 @@ mod tests {
                     admission.sandbox.settings.policy["network_policies"],
                     network(intersection)
                 );
-                assert_eq!(admission.receipt.expires_at, (now < 10).then_some(10));
+                assert_eq!(
+                    admission.receipt.expires_at,
+                    (now < 10).then_some(UnixSeconds::new(10))
+                );
             }
         }
     }
@@ -708,7 +790,7 @@ mod tests {
                 policy: "protected".into(),
                 approved_requirement: rule.clone(),
                 reason: "reviewed".into(),
-                expires_at: 10,
+                expires_at: UnixSeconds::new(10),
             });
             let full = Governance::try_from(spec).unwrap();
             let scoped = full.for_worker("a").unwrap();
@@ -738,7 +820,7 @@ mod tests {
             .unwrap();
         assert!(
             scoped
-                .evaluate("a", 1, None, &Default::default())
+                .evaluate("a", UnixSeconds::new(1), None, &Default::default())
                 .unwrap()
                 .sandbox
                 .settings
@@ -751,7 +833,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            base.evaluate("a", 1, None, &Default::default())
+            base.evaluate("a", UnixSeconds::new(1), None, &Default::default())
                 .unwrap()
                 .sandbox
                 .settings
@@ -770,7 +852,15 @@ mod tests {
         let launch = |profile: Value| {
             serde_json::from_value::<Governance>(profile)
                 .unwrap()
-                .launch("a", "run", &Default::default(), Some((&image, false)))
+                .launch(
+                    "a",
+                    "run",
+                    &Default::default(),
+                    Some(Registration {
+                        image: &image,
+                        export: WorkspaceExport::Discard,
+                    }),
+                )
         };
         assert!(launch(profile.clone()).is_err());
         profile["policies"]["protected"]["requires"]["/policy/filesystem_policy"] =
@@ -805,6 +895,47 @@ mod tests {
                 valid,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn launch_settings_are_typed_so_meaningless_values_do_not_parse() {
+        let base = serde_json::to_value(config()).unwrap();
+        let sandbox = |field: &str, value: Value| {
+            let mut spec = base.clone();
+            spec["workers"]["a"]["sandbox"][field] = value;
+            serde_json::from_value::<Governance>(spec)
+        };
+        for (field, value) in [
+            ("gpu", json!(0)),
+            ("create_retry", json!(0)),
+            ("create_retry", json!({"timeout_seconds": 0})),
+            ("create_retry", json!("forever")),
+            ("approval_mode", json!("maybe")),
+            ("container_engine", json!(true)),
+        ] {
+            assert!(sandbox(field, value.clone()).is_err(), "{field}={value}");
+        }
+        let settings = |field: &str, value: Value| {
+            let Governance(spec) = sandbox(field, value).unwrap();
+            spec.workers["a"].sandbox.settings.clone()
+        };
+        assert_eq!(
+            settings("create_retry", json!("disabled")).create_retry,
+            Some(CreateRetry::Disabled)
+        );
+        assert_eq!(
+            settings("create_retry", json!({"timeout_seconds": 30})).create_retry,
+            Some(CreateRetry::TimeoutSeconds(NonZeroU32::new(30).unwrap()))
+        );
+        assert_eq!(
+            settings("approval_mode", json!("auto")).approval_mode,
+            Some(ApprovalMode::Auto)
+        );
+        assert_eq!(settings("gpu", json!(2)).gpu, NonZeroU32::new(2));
+        // The name a policy check compares with is the wire name.
+        for mode in [ApprovalMode::Manual, ApprovalMode::Auto] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
         }
     }
 
@@ -916,7 +1047,7 @@ mod tests {
             worker: "a".into(),
             policy: "protected".into(),
             approved_requirement: g.policies["protected"].clone(),
-            expires_at: 10,
+            expires_at: UnixSeconds::new(10),
             reason: "migration".into(),
         });
         assert_eq!(
@@ -928,7 +1059,10 @@ mod tests {
                 .copied(),
             Some(Disposition::Excepted)
         );
-        assert_eq!(admit(&g, "a", 9).unwrap().receipt.expires_at, Some(10));
+        assert_eq!(
+            admit(&g, "a", 9).unwrap().receipt.expires_at,
+            Some(UnixSeconds::new(10))
+        );
         assert!(admit(&g, "b", 9).is_err());
         assert!(admit(&g, "a", 10).is_err());
         g.policies

@@ -1,7 +1,7 @@
-use crate::CheckpointArchive;
 use crate::{
-    Attempt, Report, SandboxId,
-    policy::Governance,
+    Attempt, CheckpointArchive, Report, SandboxId, UnixSeconds, WorkloadProgress, WorkspaceExport,
+    deadline::Deadline,
+    policy::{Governance, Launch, Registration},
     sandbox::{Observer, OpenShell, Prepared},
 };
 use anyhow::{Result, ensure};
@@ -50,8 +50,8 @@ pub enum RunError {
 pub struct Workspace<'a> {
     /// Compressed archive to deliver to the guest. Omit to start fresh.
     pub restore: Option<&'a CheckpointArchive>,
-    /// Request the archive produced by this invocation.
-    pub capture: bool,
+    /// Whether to return the archive produced by this invocation.
+    pub export: WorkspaceExport,
 }
 
 /// Validated workload output, also available inside a cleanup error.
@@ -80,43 +80,34 @@ pub enum Invocation<'a> {
         command: &'a crate::ImageCommand,
         variables: Option<&'a serde_json::Value>,
         workspace: Workspace<'a>,
-        progress: bool,
+        progress: WorkloadProgress,
     },
 }
 
 impl Invocation<'_> {
     pub(crate) fn encode(&self, task_id: &str) -> Result<Vec<u8>> {
-        use crate::protocol::{Checkpoint, Envelope, ImageInput};
+        use crate::protocol::{Envelope, ImageInput, WorkspaceTransfer};
         let task_id = task_id.to_owned();
         match self {
-            Self::Service(input) => Envelope {
-                task_id,
-                input,
-                checkpoint: None,
-            }
-            .encode(),
+            Self::Service(input) => Envelope { task_id, input }.encode(),
             Self::Image {
                 command,
                 variables,
                 workspace,
                 progress,
-            } => {
-                let checkpoint =
-                    (workspace.capture || workspace.restore.is_some()).then(|| Checkpoint {
-                        archive: workspace.restore.cloned(),
-                        save: workspace.capture,
-                    });
-                Envelope {
-                    task_id,
-                    checkpoint,
-                    input: ImageInput {
-                        task: *command,
-                        variables: *variables,
-                        progress: *progress,
+            } => Envelope {
+                task_id,
+                input: ImageInput {
+                    task: *command,
+                    variables: *variables,
+                    progress: *progress,
+                    workspace: WorkspaceTransfer {
+                        restore: workspace.restore.cloned(),
+                        export: workspace.export,
                     },
-                }
-                .encode_image_frame()
+                },
             }
+            .encode_image_frame(),
         }
     }
 }
@@ -179,6 +170,14 @@ impl Executor {
         }
     }
 
+    fn expiry(&self, launch: &Launch) -> Option<UnixSeconds> {
+        self.constraints
+            .expires_at
+            .into_iter()
+            .chain(launch.expires_at)
+            .min()
+    }
+
     /// Retry a deletion against the same gateway and workspace as the attempt.
     pub async fn request_deletion(&self, sandbox: &SandboxId) -> Result<()> {
         self.gateway.request_deletion(sandbox).await
@@ -201,7 +200,10 @@ impl Executor {
                 match invocation {
                     Invocation::Image {
                         command, workspace, ..
-                    } => Some((&command.spec().image, workspace.capture)),
+                    } => Some(Registration {
+                        image: &command.spec().image,
+                        export: workspace.export,
+                    }),
                     Invocation::Service(_) => None,
                 },
             )
@@ -219,8 +221,8 @@ impl Executor {
     pub(crate) fn admit(
         &self,
         service: &str,
-        registration: Option<(&crate::PinnedImage, bool)>,
-    ) -> Result<crate::policy::Launch> {
+        registration: Option<Registration<'_>>,
+    ) -> Result<Launch> {
         self.governance
             .launch(&self.profile, service, &self.constraints, registration)
     }
@@ -229,7 +231,7 @@ impl Executor {
         &self,
         name: SandboxId,
         task_id: &str,
-        launch: crate::policy::Launch,
+        launch: Launch,
         progress: impl Fn(&str) + Send + Sync + 'static,
         run: impl FnOnce(Prepared, Observer) -> F + Send + 'static,
     ) -> Result<T, ExecutionError<T>>
@@ -237,14 +239,8 @@ impl Executor {
         T: Send + 'static,
         F: Future<Output = Result<T, RunError>> + Send + 'static,
     {
-        let expiry = self
-            .constraints
-            .expires_at
-            .into_iter()
-            .chain(launch.expires_at)
-            .min();
-        let deadline = crate::deadline::Deadline::new(self.timeout, expiry)
-            .map_err(ExecutionError::Refused)?;
+        let deadline =
+            Deadline::new(self.timeout, self.expiry(&launch)).map_err(ExecutionError::Refused)?;
         let progress: Observer = Arc::new(observe(progress));
         let task_id = task_id.to_owned();
         let gateway = self.gateway.clone();
@@ -252,8 +248,7 @@ impl Executor {
         let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let mut work = tokio::task::JoinSet::new();
-            let execution_gateway = gateway.clone();
-            let sandbox_name = name.as_str().to_owned();
+            let (execution_gateway, sandbox_name) = (gateway.clone(), name.as_str().to_owned());
             let observer = progress.clone();
             work.spawn(async move {
                 let sandbox = execution_gateway
@@ -297,12 +292,15 @@ impl Executor {
     }
 }
 
+/// Progress messages queued for a slow callback. Further messages are dropped.
+const PROGRESS_BACKLOG: usize = 64;
+
 // User callbacks may block or panic. Only the observer waits for them. The owner
 // continues to enforce deadlines, drain the guest and request deletion.
 fn observe(
     callback: impl Fn(&str) + Send + Sync + 'static,
 ) -> impl Fn(&str) + Send + Sync + 'static {
-    let (tx, mut rx) = mpsc::channel::<String>(64);
+    let (tx, mut rx) = mpsc::channel::<String>(PROGRESS_BACKLOG);
     tokio::spawn(async move {
         let mut callback = callback;
         while let Some(message) = rx.recv().await {

@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Evan Hines <evan.hines.js@gmail.com>
+Date: Mon, 7 Dec 2026 13:39:20 -0500
+Subject: [PATCH] Let an embedding binary serve the driver with its own
+ extensions
+
+VmDriver::new_with_extensions is public, but the launched-driver entry
+point that the gateway starts lives in the binary and always calls
+VmDriver::new with an empty registry. A binary that registers lifecycle
+extensions therefore has to copy serve.rs and listener.rs.
+
+Move both modules into the library. serve::dispatch_with takes
+ServeOptions: the extension registry and an optional VM launcher, for an
+embedding binary that does not handle the internal launcher arguments
+itself. serve::dispatch keeps the stock behaviour, and the stock binary
+calls it unchanged.
+
+Licensed under OpenShell's Apache-2.0 license.
+---
+ crates/openshell-driver-vm/src/lib.rs   |  4 +++
+ crates/openshell-driver-vm/src/main.rs  |  6 ++--
+ crates/openshell-driver-vm/src/serve.rs | 47 +++++++++++++++++++------
+ 3 files changed, 43 insertions(+), 14 deletions(-)
+
+diff --git a/crates/openshell-driver-vm/src/lib.rs b/crates/openshell-driver-vm/src/lib.rs
+index 23de659..9e84498 100644
+--- a/crates/openshell-driver-vm/src/lib.rs
++++ b/crates/openshell-driver-vm/src/lib.rs
+@@ -26,6 +26,8 @@ mod layer_applier;
+ #[cfg(feature = "compute-driver")]
+ pub mod lifecycle;
+ #[cfg(feature = "compute-driver")]
++pub mod listener;
++#[cfg(feature = "compute-driver")]
+ pub mod otel_tracing;
+ #[cfg(feature = "compute-driver")]
+ pub mod procguard;
+@@ -34,6 +36,8 @@ mod rootfs;
+ #[cfg(feature = "compute-driver")]
+ mod runtime;
+ #[cfg(feature = "compute-driver")]
++pub mod serve;
++#[cfg(feature = "compute-driver")]
+ pub mod settings;
+ 
+ #[cfg(feature = "compute-driver")]
+diff --git a/crates/openshell-driver-vm/src/main.rs b/crates/openshell-driver-vm/src/main.rs
+index 407ad3e..4053cd6 100644
+--- a/crates/openshell-driver-vm/src/main.rs
++++ b/crates/openshell-driver-vm/src/main.rs
+@@ -16,9 +16,7 @@ use std::path::PathBuf;
+ use tokio::net::UnixListener;
+ use tracing::info;
+ 
+-mod listener;
+-mod serve;
+-use listener::{
++use openshell_driver_vm::listener::{
+     AuthenticatedUnixIncoming, prepare_compute_driver_socket, restrict_socket_permissions,
+     shutdown_signal,
+ };
+@@ -295,7 +293,7 @@ struct Args {
+ 
+ #[tokio::main]
+ async fn main() -> Result<()> {
+-    if let Some(code) = serve::dispatch().await {
++    if let Some(code) = openshell_driver_vm::serve::dispatch().await {
+         std::process::exit(code);
+     }
+     let args = Args::parse();
+diff --git a/crates/openshell-driver-vm/src/serve.rs b/crates/openshell-driver-vm/src/serve.rs
+index b419ae2..e6ae335 100644
+--- a/crates/openshell-driver-vm/src/serve.rs
++++ b/crates/openshell-driver-vm/src/serve.rs
+@@ -7,16 +7,20 @@
+ //! `[openshell.drivers.vm]` table on stdin, then delivers gateway-owned
+ //! metadata with the `Configure` RPC. No VM state is created before
+ //! `Configure` succeeds.
++//!
++//! A binary that embeds this driver with its own lifecycle extensions calls
++//! [`dispatch_with`] from `main`, before handling its own arguments.
+ 
+ use std::path::PathBuf;
+ 
++use crate::lifecycle::LifecycleExtensionRegistry;
++use crate::settings::{VmSettings, settings_with_environment};
++use crate::{VmDriver, VmDriverConfig, procguard};
+ use clap::Parser;
+ use openshell_core::VERSION;
+ use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
+ use openshell_driver_sdk::launch::{ConfigureRequest, Deferred, Launch, LaunchInfo};
+ use openshell_driver_sdk::{GatewayContext, StartResult};
+-use openshell_driver_vm::settings::{VmSettings, settings_with_environment};
+-use openshell_driver_vm::{VmDriver, VmDriverConfig, procguard};
+ use tokio::net::UnixListener;
+ use tonic::Status;
+ use tracing::info;
+@@ -45,10 +49,27 @@ struct ServeArgs {
+     gpu_vcpus: u8,
+ }
+ 
++/// What a binary embedding the driver adds to the launched driver.
++#[derive(Debug, Clone, Default)]
++pub struct ServeOptions {
++    /// Lifecycle extensions every sandbox on this driver is offered.
++    pub extensions: LifecycleExtensionRegistry,
++    /// The VM launcher the driver spawns for each sandbox. `None` uses the
++    /// current executable, which must then handle the driver's internal VM
++    /// launcher arguments. An embedding binary that does not can name an
++    /// `openshell-driver-vm` binary from the same `OpenShell` revision.
++    pub launcher_bin: Option<PathBuf>,
++}
++
+ /// Run `serve` or `preflight` when that is the first argument, and return the
+ /// process exit code. Any other invocation returns `None` and takes the
+ /// standalone path.
+ pub async fn dispatch() -> Option<i32> {
++    dispatch_with(ServeOptions::default()).await
++}
++
++/// [`dispatch`] for a binary that embeds the driver with `options`.
++pub async fn dispatch_with(options: ServeOptions) -> Option<i32> {
+     let args: Vec<String> = std::env::args().collect();
+     match args.get(1)?.as_str() {
+         "serve" => {
+@@ -56,7 +77,7 @@ pub async fn dispatch() -> Option<i32> {
+                 std::iter::once("openshell-driver-vm serve".to_string())
+                     .chain(args.into_iter().skip(2)),
+             );
+-            Some(serve(parsed).await)
++            Some(serve(parsed, options).await)
+         }
+         "preflight" => Some(preflight()),
+         _ => None,
+@@ -77,13 +98,13 @@ fn preflight() -> i32 {
+     }
+ }
+ 
+-async fn serve(args: ServeArgs) -> i32 {
++async fn serve(args: ServeArgs, options: ServeOptions) -> i32 {
+     let tracing = openshell_otel::install_deferred_driver_tracing(
+-        openshell_driver_vm::otel_tracing::TRACING,
++        crate::otel_tracing::TRACING,
+         &args.log_level,
+         openshell_core::color::stdout_ansi(),
+     );
+-    match run(args, tracing).await {
++    match run(args, options, tracing).await {
+         Ok(()) => 0,
+         Err(result) => result.report(),
+     }
+@@ -91,6 +112,7 @@ async fn serve(args: ServeArgs) -> i32 {
+ 
+ async fn run(
+     args: ServeArgs,
++    options: ServeOptions,
+     tracing: openshell_otel::DeferredDriverTracing,
+ ) -> Result<(), StartResult> {
+     let settings = read_settings()?;
+@@ -120,8 +142,9 @@ async fn run(
+             let settings = settings.clone();
+             let log_level = log_level.clone();
+             let tracing = tracing.clone();
++            let options = options.clone();
+             let gpu = (args.gpu, args.gpu_mem_mib, args.gpu_vcpus);
+-            async move { apply_configure(settings, &log_level, gpu, &tracing, request).await }
++            async move { apply_configure(settings, &log_level, gpu, &tracing, options, request).await }
+         },
+     );
+     let shutdown = launch.shutdown();
+@@ -157,6 +180,7 @@ async fn apply_configure(
+     log_level: &str,
+     gpu: (bool, u32, u8),
+     tracing: &openshell_otel::DeferredDriverTracing,
++    options: ServeOptions,
+     request: ConfigureRequest,
+ ) -> Result<VmDriver, Status> {
+     let gateway = GatewayContext::try_from(&request.gateway.clone().unwrap_or_default())?;
+@@ -171,7 +195,7 @@ async fn apply_configure(
+     let supervisor_otlp = openshell_driver_sdk::supervisor_otlp(request.telemetry.as_ref())?;
+     let admission =
+         openshell_driver_sdk::admission_from_json(&request.resource_admission_policy_json)?;
+-    let config = driver_config(
++    let mut config = driver_config(
+         settings,
+         &gateway,
+         request.network_trust.as_ref(),
+@@ -180,7 +204,10 @@ async fn apply_configure(
+         log_level,
+         gpu,
+     )?;
+-    VmDriver::new(config).await.map_err(Status::internal)
++    config.launcher_bin = options.launcher_bin;
++    VmDriver::new_with_extensions(config, options.extensions)
++        .await
++        .map_err(Status::internal)
+ }
+ 
+ /// The driver configuration for `settings` and the gateway's metadata. An
+@@ -258,8 +285,8 @@ fn driver_config(
+ 
+ #[cfg(test)]
+ mod tests {
++    use crate::settings::settings_from_table;
+     use openshell_driver_sdk::launch::NetworkTrust;
+-    use openshell_driver_vm::settings::settings_from_table;
+ 
+     use super::*;
+ 

@@ -1,12 +1,12 @@
 //! Restrictions applied after operator governance and image binding.
-use crate::policy::Labels;
+use crate::{UnixSeconds, policy::Labels};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 #[derive(Clone, Default)]
 pub struct Constraints {
     pub labels: Labels,
-    pub expires_at: Option<i64>,
+    pub expires_at: Option<UnixSeconds>,
     pub policies: Vec<(String, Value)>,
 }
 

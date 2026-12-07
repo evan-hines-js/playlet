@@ -1,12 +1,23 @@
 .DEFAULT_GOAL := check
-.PHONY: check image-tools guest-launcher vm check-vm check-kind
+.PHONY: check check-vm-driver image-tools guest-launcher vm check-vm check-kind
 OPENSHELL_BIN ?= openshell
 CARGO_TARGET_DIR ?= target
-check: image-tools
+check: image-tools check-vm-driver
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace --all-targets
 	go test tools/image-rootfs.go tools/image-rootfs_test.go
+
+# The VM driver builds against the pinned OpenShell revision plus runtime/patches/openshell.
+check-vm-driver:
+	shellcheck runtime/vm-driver/stage runtime/vm-driver/build runtime/vm-driver/src/engine-init.sh \
+	  runtime/container-engine/start-engine runtime/container-engine/smoke-test
+	cd runtime/vm-driver && cargo fmt -- --check
+	@stage=$$(mktemp -d) && trap 'rm -rf -- "$$stage"' EXIT && \
+	  runtime/vm-driver/stage "$$stage" && \
+	  cd "$$stage/vm-driver" && \
+	  CARGO_TARGET_DIR="$(abspath $(CARGO_TARGET_DIR))/vm-driver" cargo clippy --locked --all-targets -- -D warnings && \
+	  CARGO_TARGET_DIR="$(abspath $(CARGO_TARGET_DIR))/vm-driver" cargo test --locked
 
 # The archive writer runs on the host. The launcher runs inside a Linux amd64 image.
 image-tools: guest-launcher

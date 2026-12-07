@@ -9,9 +9,19 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use playlet::{
-    CheckpointArchive, Outputs, Report,
-    protocol::{self, Envelope, ImageInput, MAX_CHECKPOINT_BYTES},
+    CheckpointArchive, Outputs, Report, WorkspaceExport,
+    protocol::{self, Envelope, ImageInput, MAX_CHECKPOINT},
 };
+
+/// Where the workload finds the workspace it resumes from.
+const RESTORE_PATH: &str = "/tmp/playlet-restore.tgz";
+/// Where the workload leaves the workspace to return.
+const CHECKPOINT_PATH: &str = "/tmp/playlet-checkpoint.tgz";
+/// Archive bytes per checkpoint frame. Three bytes encode into four characters
+/// without padding, so 1536 bytes fill exactly one 2048-character frame.
+const CHECKPOINT_CHUNK: usize = 1536;
+/// The exit status of a guest that reached its invocation deadline, as timeout(1) reports.
+const DEADLINE_EXIT: i32 = 124;
 
 fn save_checkpoint(path: &Path, mut output: impl Write) -> Result<()> {
     let file = OpenOptions::new()
@@ -21,11 +31,10 @@ fn save_checkpoint(path: &Path, mut output: impl Write) -> Result<()> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "invalid workspace checkpoint");
     let mut bytes = Vec::new();
-    file.take(MAX_CHECKPOINT_BYTES as u64 + 1)
+    file.take(MAX_CHECKPOINT.get() as u64 + 1)
         .read_to_end(&mut bytes)?;
     let archive = CheckpointArchive::try_from(bytes)?;
-    // 1536 input bytes encode into exactly one 2048-character frame.
-    for chunk in archive.as_bytes().chunks(1536) {
+    for chunk in archive.as_bytes().chunks(CHECKPOINT_CHUNK) {
         writeln!(output, "{}{}", protocol::STATE, STANDARD.encode(chunk))?;
     }
     Ok(())
@@ -65,7 +74,7 @@ fn arm_deadline() -> Result<()> {
         .spawn(move || {
             std::thread::sleep(remaining.saturating_sub(start.elapsed()));
             let _ = killpg(group, Signal::SIGKILL);
-            std::process::exit(124);
+            std::process::exit(DEADLINE_EXIT);
         })?;
     Ok(())
 }
@@ -73,11 +82,10 @@ fn arm_deadline() -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     arm_deadline()?;
-    let mut envelope = Envelope::<ImageInput>::read_image_frame(io::stdin().lock())?;
-    if let Some(archive) = envelope.checkpoint.as_mut().and_then(|c| c.archive.take()) {
-        restore_checkpoint(Path::new("/tmp/playlet-restore.tgz"), &archive)?;
+    let mut input = Envelope::<ImageInput>::read_image_frame(io::stdin().lock())?.input;
+    if let Some(archive) = input.workspace.restore.take() {
+        restore_checkpoint(Path::new(RESTORE_PATH), &archive)?;
     }
-    let input = envelope.input;
     let mut stdout = process::Capture::default();
     let mut stderr = process::Capture::default();
     let result = process::execute(&input, &mut stdout, &mut stderr).await;
@@ -104,8 +112,8 @@ async fn main() -> Result<()> {
         None => Report::success(outputs)?,
     };
     let mut output = io::stdout().lock();
-    if envelope.checkpoint.is_some_and(|c| c.save) {
-        save_checkpoint(Path::new("/tmp/playlet-checkpoint.tgz"), &mut output)?;
+    if input.workspace.export == WorkspaceExport::Archive {
+        save_checkpoint(Path::new(CHECKPOINT_PATH), &mut output)?;
     }
     write!(output, "{}", protocol::RESULT)?;
     serde_json::to_writer(&mut output, &report)?;

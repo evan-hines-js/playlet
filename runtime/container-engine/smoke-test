@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run within a disposable job against its private engine.
+set -eu
+: "${DOCKER_HOST:?set DOCKER_HOST to the job engine socket}"
+case "$DOCKER_HOST" in unix://*) ;; *) echo "a local job socket is required" >&2; exit 2;; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/playlet-engine-test.XXXXXXXX")
+name=$(basename "$work" | tr "[:upper:]" "[:lower:]")
+cleanup() {
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker network rm "$name" >/dev/null 2>&1 || true
+    docker image rm "$name" >/dev/null 2>&1 || true
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+docker run --rm alpine:3.20 echo hello-from-docker
+printf 'FROM alpine:3.20\nCOPY message /message\nCMD ["cat","/message"]\n' > "$work/Dockerfile"
+echo image-built > "$work/message"
+DOCKER_BUILDKIT=0 docker build -q -t "$name" "$work"
+test "$(docker run --rm "$name")" = image-built
+docker network create "$name" >/dev/null
+docker run -d --name "$name" --network "$name" --network-alias web nginx:alpine >/dev/null
+docker run --rm --network "$name" alpine:3.20 sh -ec \
+    'for i in 1 2 3 4 5; do wget -qO /dev/null http://web && exit 0; sleep 1; done; exit 1'
+echo 'Container execution, local image builds and service DNS passed.'

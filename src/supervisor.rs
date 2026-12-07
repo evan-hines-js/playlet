@@ -11,6 +11,13 @@ use russh::{
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{process::Child, time::timeout_at};
 
+/// How often to recheck a sandbox that is still starting.
+const PHASE_POLL: Duration = Duration::from_millis(200);
+/// How long the supervisor has to confirm a requested termination.
+const TERMINATION_ACK: Duration = Duration::from_secs(5);
+/// The exit status a shell reports for a process killed by SIGKILL.
+const KILLED_EXIT: u32 = 128 + 9;
+
 struct PinnedHost(Fingerprint);
 
 impl client::Handler for PinnedHost {
@@ -30,8 +37,18 @@ pub(crate) struct Supervisor {
 struct Identity {
     name: String,
     workspace: String,
-    phase: String,
+    phase: Phase,
     host_key_fingerprint: String,
+}
+
+/// The OpenShell lifecycle phases a command can wait for or run in.
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+enum Phase {
+    Provisioning,
+    Starting,
+    Ready,
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl Supervisor {
@@ -52,15 +69,15 @@ impl Supervisor {
                 identity.name == name && identity.workspace == workspace,
                 "foreign sandbox identity"
             );
-            match identity.phase.as_str() {
-                "Ready" => {
+            match identity.phase {
+                Phase::Ready => {
                     break identity
                         .host_key_fingerprint
                         .parse()
                         .context("missing or invalid sandbox host key")?;
                 }
-                "Provisioning" | "Starting" => tokio::time::sleep(Duration::from_millis(200)).await,
-                phase => bail!("sandbox cannot accept a command in phase {phase}"),
+                Phase::Provisioning | Phase::Starting => tokio::time::sleep(PHASE_POLL).await,
+                Phase::Other(phase) => bail!("sandbox cannot accept a command in phase {phase}"),
             }
         };
         let dir = tempfile::tempdir()?;
@@ -153,14 +170,14 @@ impl Supervisor {
                 };
                 let ack = lifetime
                     .host
-                    .min(tokio::time::Instant::now() + Duration::from_secs(5));
+                    .min(tokio::time::Instant::now() + TERMINATION_ACK);
                 let exit = timeout_at(ack, stop)
                     .await
                     .context("supervisor did not confirm command termination")
                     .and_then(|result| result)
                     .map_err(RunError::Unconfirmed)?;
                 match exit {
-                    Termination::Code(137) | Termination::Signal(Sig::KILL) => {
+                    Termination::Code(KILLED_EXIT) | Termination::Signal(Sig::KILL) => {
                         return Err(reason);
                     }
                     // A completed command can race a host cancellation request.
@@ -233,4 +250,33 @@ fn operator_command(entry: &Entrypoint) -> String {
         line.push('\'');
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_parse_known_names_and_keep_unknown_ones() {
+        for (name, phase) in [
+            ("Provisioning", Phase::Provisioning),
+            ("Starting", Phase::Starting),
+            ("Ready", Phase::Ready),
+            ("Deleting", Phase::Other("Deleting".into())),
+        ] {
+            assert_eq!(serde_json::from_value::<Phase>(name.into()).unwrap(), phase);
+        }
+    }
+
+    #[test]
+    fn the_operator_command_quotes_every_word() {
+        let entry: Entrypoint = serde_json::from_value(
+            serde_json::json!({"program": "/bin/echo", "args": ["it's", "a b"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            operator_command(&entry),
+            r"exec '/bin/echo' 'it'\''s' 'a b'"
+        );
+    }
 }
