@@ -12,6 +12,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{
@@ -186,7 +187,8 @@ impl OpenShell {
             supervisor: crate::supervisor::Supervisor::connect(self, name)
                 .await
                 .map_err(Fault::Provision)?,
-            entry: Some(launch.entry),
+            entry: launch.entry,
+            commands: Mutex::new(CommandState::Open(0)),
             deadline,
             progress,
         })))
@@ -236,28 +238,54 @@ impl Prepared {
                 drop(staging);
                 output
             }
-            Self::Service(mut session) => session.dispatch(body, session.deadline).await,
+            Self::Service(session) => session.dispatch(body, session.deadline).await,
         }
     }
 }
 
-/// A single admitted service in a live sandbox. Each call uses the same workspace
-/// and profile-owned entrypoint. An interrupted dispatch consumes the ability to dispatch again.
+/// A single admitted service in a live sandbox. Concurrent commands share its workspace,
+/// entrypoint and lifetime. Losing a command receipt closes the session to further dispatch.
 pub struct ServiceSession {
     supervisor: crate::supervisor::Supervisor,
-    entry: Option<Entrypoint>,
+    entry: Entrypoint,
+    commands: Mutex<CommandState>,
     deadline: Deadline,
     progress: Observer,
 }
 
+enum CommandState {
+    Open(usize),
+    Unconfirmed,
+}
+
+// The receipt belongs to the dispatch future. Dropping the future after it starts
+// may leave a remote process running, even when another channel has a clean exit.
+struct PendingCommand<'a> {
+    commands: &'a Mutex<CommandState>,
+    confirmed: bool,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        let mut state = self.commands.lock().unwrap();
+        if let CommandState::Open(active) = &mut *state {
+            if self.confirmed {
+                *active -= 1;
+            } else {
+                *state = CommandState::Unconfirmed;
+            }
+        }
+    }
+}
+
 impl ServiceSession {
     pub(crate) fn available(&self) -> bool {
-        self.entry.is_some()
+        matches!(*self.commands.lock().unwrap(), CommandState::Open(0))
     }
 
     /// Run one command, bounded by both the supplied timeout and the sandbox lifetime.
     pub async fn execute(
-        &mut self,
+        &self,
         task_id: &str,
         input: &serde_json::Value,
         timeout: std::num::NonZeroU32,
@@ -269,20 +297,22 @@ impl ServiceSession {
         self.dispatch(body, deadline).await
     }
 
-    async fn dispatch(
-        &mut self,
-        body: Vec<u8>,
-        deadline: Deadline,
-    ) -> Result<ExecutionOutput, Fault> {
-        let entry = self.entry.take().ok_or_else(|| {
-            Fault::Unconfirmed(anyhow::anyhow!(
-                "prior sandbox command has no confirmed outcome"
-            ))
-        })?;
-        let output = self.run_command(&entry, body, deadline).await;
-        if matches!(output, Ok(_) | Err(Fault::CommandTimedOut)) {
-            self.entry = Some(entry);
-        }
+    async fn dispatch(&self, body: Vec<u8>, deadline: Deadline) -> Result<ExecutionOutput, Fault> {
+        let mut pending = {
+            let mut state = self.commands.lock().unwrap();
+            let CommandState::Open(active) = &mut *state else {
+                return Err(Fault::Unconfirmed(anyhow::anyhow!(
+                    "prior sandbox command has no confirmed outcome"
+                )));
+            };
+            *active += 1;
+            PendingCommand {
+                commands: &self.commands,
+                confirmed: false,
+            }
+        };
+        let output = self.run_command(&self.entry, body, deadline).await;
+        pending.confirmed = matches!(output, Ok(_) | Err(Fault::CommandTimedOut));
         output
     }
 

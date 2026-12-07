@@ -274,6 +274,17 @@ async fn wait_for_call(root: &std::path::Path, operation: &str) {
     .unwrap();
 }
 
+async fn wait_for_file(root: &std::path::Path, name: &str) {
+    let path = root.join(name);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Operation {
     ProvisionFailure,
@@ -532,6 +543,96 @@ async fn service_session_admits_once_and_reuses_the_workspace_between_commands()
     );
 }
 
+#[tokio::test]
+async fn concurrent_commands_join_inside_one_admitted_workspace() {
+    let (dir, executor) = fixture();
+    fs::write(
+        dir.path().join("exec.sh"),
+        r#"
+        if mkdir started; then
+            while ! test -f released; do sleep 0.05; done
+            echo joined
+        else
+            touch released
+            echo released
+        fi
+    "#,
+    )
+    .unwrap();
+    let mut answers = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            |session| {
+                Box::pin(async move {
+                    let limit = NonZeroU32::new(5).unwrap();
+                    let (a, b) = tokio::try_join!(
+                        session.execute("a", &Value::Null, limit),
+                        session.execute("b", &Value::Null, limit),
+                    )?;
+                    Ok([
+                        a.report.outputs()["result"].trim().to_owned(),
+                        b.report.outputs()["result"].trim().to_owned(),
+                    ])
+                })
+            },
+        )
+        .await
+        .unwrap();
+    answers.sort();
+    assert_eq!(answers, ["joined", "released"]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\nexec\ndelete\n"
+    );
+}
+
+#[tokio::test]
+async fn a_concurrent_success_cannot_reopen_a_session_after_a_lost_receipt() {
+    let (dir, executor) = fixture();
+    let workspace = dir.path().to_owned();
+    fs::write(
+        workspace.join("exec.sh"),
+        r#"
+        if mkdir first; then exec sleep 30; fi
+        touch second
+        while ! test -f release; do sleep 0.05; done
+        echo done
+    "#,
+    )
+    .unwrap();
+    let outcome = executor.attempt().with_service("echo", "session", |_| {}, move |session| {
+        Box::pin(async move {
+            let limit = NonZeroU32::new(5).unwrap();
+            let mut first = Box::pin(session.execute("first", &Value::Null, limit));
+            let mut second = Box::pin(session.execute("second", &Value::Null, limit));
+            tokio::select! {
+                result = &mut first => panic!("first finished before release: {result:?}"),
+                () = wait_for_file(&workspace, "first") => {}
+            }
+            tokio::select! {
+                result = &mut second => panic!("second finished before release: {result:?}"),
+                () = wait_for_file(&workspace, "second") => {}
+            }
+            drop(first);
+            fs::write(workspace.join("release"), "").unwrap();
+            second.await?;
+            assert!(matches!(session.execute("third", &Value::Null, limit).await, Err(RunError::Unconfirmed(_))));
+            Ok(())
+        })
+    }).await;
+    assert!(matches!(
+        outcome,
+        Err(ExecutionError::Run(RunError::Unconfirmed(_)))
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\nexec\ndelete\n"
+    );
+}
+
 fn try_reusing_interrupted_session(
     session: &mut playlet::ServiceSession,
 ) -> playlet::SessionWork<'_, ()> {
@@ -626,7 +727,7 @@ async fn confirmed_command_timeout_allows_the_next_command_in_the_same_workspace
             .with_service("echo", "job", |_| {}, resume_after_timeout)
             .await
     });
-    wait_for_call(dir.path(), "exec").await;
+    wait_for_file(dir.path(), "ready").await;
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(2)).await;
     tokio::time::resume();
