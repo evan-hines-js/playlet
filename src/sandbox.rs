@@ -2,8 +2,9 @@
 use crate::RunError as Fault;
 use crate::capture::{Capture, Progress};
 use crate::{
-    ExecutionOutput, Outputs, Report,
-    policy::{DirectSource, Entrypoint, Launch, LaunchSource, OutputFormat},
+    Bytes, ExecutionOutput, Outputs, Report, WorkspaceExport,
+    policy::{CreateRetry, DirectSource, Entrypoint, Launch, LaunchSource, OutputFormat},
+    task::TEXT_RESULT,
 };
 use crate::{deadline::Deadline, protocol};
 use anyhow::{Context, Result, ensure};
@@ -12,13 +13,38 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
+
+/// Where worker images keep the rootfs archives a profile can select.
+const ROOTFS_DIR: &str = "/usr/local/share/playlet";
+/// The policy and image archive a sandbox is created from, in its staging directory.
+const POLICY_FILE: &str = "policy.json";
+const IMAGE_ARCHIVE: &str = "workload.tar.gz";
+/// How long OpenShell has to acknowledge a deletion request.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Stdout a service command may transfer, including progress records the host consumes.
+fn service_transfer_limit(format: OutputFormat) -> Bytes {
+    match format {
+        OutputFormat::Text => Bytes::mib(1),
+        // A report carries up to its structured result plus outputs and framing.
+        OutputFormat::Report => Bytes::mib(9),
+    }
+}
+
+/// Stdout an image invocation may transfer, including its checkpoint frames.
+fn image_transfer_limit(export: WorkspaceExport) -> Bytes {
+    match export {
+        WorkspaceExport::Discard => Bytes::mib(1),
+        WorkspaceExport::Archive => Bytes::mib(32),
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct OpenShell {
@@ -29,7 +55,7 @@ pub(crate) struct OpenShell {
 fn result(format: OutputFormat, bytes: Vec<u8>) -> Result<Report> {
     match format {
         OutputFormat::Text => Report::success(Outputs::from([(
-            "result".into(),
+            TEXT_RESULT.into(),
             String::from_utf8(bytes)?,
         )])),
         OutputFormat::Report => Ok(serde_json::from_slice(&bytes)?),
@@ -84,23 +110,22 @@ impl OpenShell {
         if let Some(t) = conf.provision_timeout_seconds {
             cmd.arg(format!("--timeout={}", t.get().min(deadline.seconds)));
         }
-        match conf.create_retry_seconds {
-            Some(0) => {
+        match conf.create_retry {
+            Some(CreateRetry::Disabled) => {
                 cmd.arg("--no-create-retry");
             }
-            Some(n) => {
+            Some(CreateRetry::TimeoutSeconds(n)) => {
                 cmd.arg(format!("--create-retry-timeout={n}"));
             }
             None => {}
         }
-        for (flag, value) in [
-            ("cpu", &conf.cpu),
-            ("memory", &conf.memory),
-            ("approval-mode", &conf.approval_mode),
-        ] {
+        for (flag, value) in [("cpu", &conf.cpu), ("memory", &conf.memory)] {
             if let Some(value) = value {
                 cmd.arg(format!("--{flag}={value}"));
             }
+        }
+        if let Some(mode) = conf.approval_mode {
+            cmd.arg(format!("--approval-mode={}", mode.as_str()));
         }
         if let Some(n) = conf.gpu {
             cmd.arg(format!("--gpu={n}"));
@@ -139,27 +164,27 @@ impl OpenShell {
         &self,
         name: &str,
         launch: Launch,
-        deadline: Deadline,
+        lifetime: Deadline,
         progress: Observer,
     ) -> Result<Prepared, Fault> {
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
-        let policy = dir.path().join("policy.json");
+        let policy = dir.path().join(POLICY_FILE);
         let bytes =
             serde_json::to_vec(&launch.settings.policy).map_err(|e| Fault::Provision(e.into()))?;
         std::fs::write(&policy, bytes).map_err(|e| Fault::Provision(e.into()))?;
         let mut create = match &launch.source {
-            LaunchSource::Registered { image, capture } => {
+            LaunchSource::Registered { image, export } => {
                 progress("Preparing image filesystem");
-                let archive = dir.path().join("workload.tar.gz");
+                let archive = dir.path().join(IMAGE_ARCHIVE);
                 crate::image::stage(image.as_str(), &archive)
                     .await
                     .map_err(Fault::Provision)?;
                 let source = format!("--from={}", archive.display());
-                let create = self.create(name, &policy, &launch, deadline, &source);
+                let create = self.create(name, &policy, &launch, lifetime, &source);
                 progress("Starting sandbox");
                 return Ok(Prepared::Image {
                     command: Box::new(create),
-                    capture: *capture,
+                    export: *export,
                     staging: dir,
                 });
             }
@@ -168,10 +193,10 @@ impl OpenShell {
                     DirectSource::Image(image) => format!("--from={}", image.as_str()),
                     DirectSource::Template(name) => format!("--template={name}"),
                     DirectSource::RootfsArchive(file) => {
-                        format!("--from=/usr/local/share/playlet/{file}")
+                        format!("--from={ROOTFS_DIR}/{file}")
                     }
                 };
-                self.create(name, &policy, &launch, deadline, &flag)
+                self.create(name, &policy, &launch, lifetime, &flag)
             }
         };
         let status = create
@@ -183,13 +208,13 @@ impl OpenShell {
                 "OpenShell create exited with {status}"
             )));
         }
-        Ok(Prepared::Service(Box::new(ServiceSession {
+        Ok(Prepared::Service(Box::new(ServiceSandbox {
             supervisor: crate::supervisor::Supervisor::connect(self, name)
                 .await
                 .map_err(Fault::Provision)?,
             entry: launch.entry,
             commands: Mutex::new(CommandState::Open(0)),
-            deadline,
+            deadline: lifetime,
             progress,
         })))
     }
@@ -202,7 +227,7 @@ impl OpenShell {
         );
         let mut delete = self.command("delete");
         delete.arg(sandbox.as_str()).stdout(Stdio::null());
-        let status = tokio::time::timeout(Duration::from_secs(30), delete.status())
+        let status = tokio::time::timeout(DELETE_TIMEOUT, delete.status())
             .await
             .context("OpenShell delete timed out")?
             .context("run OpenShell delete")?;
@@ -216,10 +241,10 @@ pub(crate) type Observer = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) enum Prepared {
     Image {
         command: Box<Command>,
-        capture: bool,
+        export: WorkspaceExport,
         staging: tempfile::TempDir,
     },
-    Service(Box<ServiceSession>),
+    Service(Box<ServiceSandbox>),
 }
 
 impl Prepared {
@@ -231,10 +256,10 @@ impl Prepared {
         match self {
             Self::Image {
                 command,
-                capture,
+                export,
                 staging,
             } => {
-                let output = image_exchange(*command, body, capture, progress).await;
+                let output = image_exchange(*command, body, export, progress).await;
                 drop(staging);
                 output
             }
@@ -247,44 +272,24 @@ impl Prepared {
     }
 }
 
-/// A single admitted service in a live sandbox. Concurrent commands share its workspace,
-/// entrypoint and lifetime. Losing a command receipt closes the session to further dispatch.
-pub struct ServiceSession {
-    supervisor: crate::supervisor::Supervisor,
-    entry: Entrypoint,
-    commands: Mutex<CommandState>,
-    deadline: Deadline,
-    progress: Observer,
-}
-
-enum CommandState {
-    Open(usize),
-    Unconfirmed,
-}
-
-// The receipt belongs to the dispatch future. Dropping the future after it starts
-// may leave a remote process running, even when another channel has a clean exit.
-struct PendingCommand<'a> {
-    commands: &'a Mutex<CommandState>,
-    confirmed: bool,
-}
-
-impl Drop for PendingCommand<'_> {
-    fn drop(&mut self) {
-        let mut state = self.commands.lock().unwrap();
-        if let CommandState::Open(active) = &mut *state {
-            if self.confirmed {
-                *active -= 1;
-            } else {
-                *state = CommandState::Unconfirmed;
-            }
-        }
-    }
-}
+/// A handle to the admitted service in a live sandbox, valid until the host's work
+/// returns. Clones share one session. Concurrent commands share its workspace,
+/// entrypoint and lifetime. Losing a command receipt closes the session to further
+/// dispatch, and so does the end of the host's work.
+#[derive(Clone)]
+pub struct ServiceSession(Arc<ServiceSandbox>);
 
 impl ServiceSession {
-    pub(crate) fn available(&self) -> bool {
-        matches!(*self.commands.lock().unwrap(), CommandState::Open(0))
+    pub(crate) fn open(sandbox: ServiceSandbox) -> Self {
+        Self(Arc::new(sandbox))
+    }
+
+    /// End the session. True when every command it dispatched has a confirmed outcome.
+    pub(crate) fn close(&self) -> bool {
+        let mut state = self.0.commands.lock().unwrap();
+        let confirmed = matches!(*state, CommandState::Open(0));
+        *state = CommandState::Closed;
+        confirmed
     }
 
     /// Run one command, bounded by both the supplied timeout and the sandbox lifetime.
@@ -310,10 +315,47 @@ impl ServiceSession {
         let body = crate::Invocation::Service(input)
             .encode(task_id)
             .map_err(Fault::Dispatch)?;
-        let deadline = self.deadline.limit(timeout).map_err(Fault::Dispatch)?;
-        self.dispatch(body, deadline, cancel).await
+        let deadline = self.0.deadline.limit(timeout).map_err(Fault::Dispatch)?;
+        self.0.dispatch(body, deadline, cancel).await
     }
+}
 
+/// The admitted service in a live sandbox, before and while a session holds it.
+pub(crate) struct ServiceSandbox {
+    supervisor: crate::supervisor::Supervisor,
+    entry: Entrypoint,
+    commands: Mutex<CommandState>,
+    deadline: Deadline,
+    progress: Observer,
+}
+
+enum CommandState {
+    Open(usize),
+    Unconfirmed,
+    Closed,
+}
+
+// The receipt belongs to the dispatch future. Dropping the future after it starts
+// may leave a remote process running, even when another channel has a clean exit.
+struct PendingCommand<'a> {
+    commands: &'a Mutex<CommandState>,
+    confirmed: bool,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        let mut state = self.commands.lock().unwrap();
+        if let CommandState::Open(active) = &mut *state {
+            if self.confirmed {
+                *active -= 1;
+            } else {
+                *state = CommandState::Unconfirmed;
+            }
+        }
+    }
+}
+
+impl ServiceSandbox {
     async fn dispatch(
         &self,
         body: Vec<u8>,
@@ -322,10 +364,18 @@ impl ServiceSession {
     ) -> Result<ExecutionOutput, Fault> {
         let mut pending = {
             let mut state = self.commands.lock().unwrap();
-            let CommandState::Open(active) = &mut *state else {
-                return Err(Fault::Unconfirmed(anyhow::anyhow!(
-                    "prior sandbox command has no confirmed outcome"
-                )));
+            let active = match &mut *state {
+                CommandState::Open(active) => active,
+                CommandState::Unconfirmed => {
+                    return Err(Fault::Unconfirmed(anyhow::anyhow!(
+                        "prior sandbox command has no confirmed outcome"
+                    )));
+                }
+                CommandState::Closed => {
+                    return Err(Fault::Dispatch(anyhow::anyhow!(
+                        "service session closed when its work returned"
+                    )));
+                }
             };
             *active += 1;
             PendingCommand {
@@ -348,16 +398,16 @@ impl ServiceSession {
         deadline: Deadline,
         cancel: impl Future<Output = ()> + Send,
     ) -> Result<ExecutionOutput, Fault> {
-        let (notify, limit) = match entry.output {
-            OutputFormat::Text => (None, 1 << 20),
-            OutputFormat::Report => (Some(&*self.progress), 9 << 20),
+        let notify = match entry.output {
+            OutputFormat::Text => None,
+            OutputFormat::Report => Some(&*self.progress),
         };
         let bytes = self
             .supervisor
             .execute(
                 entry,
                 body,
-                Capture::new(limit, notify),
+                Capture::new(service_transfer_limit(entry.output), notify),
                 deadline,
                 self.deadline,
                 cancel,
@@ -373,15 +423,15 @@ impl ServiceSession {
 async fn image_exchange(
     cmd: Command,
     body: Vec<u8>,
-    capture: bool,
+    export: WorkspaceExport,
     progress: Progress<'_>,
 ) -> Result<ExecutionOutput, Fault> {
-    let max = if capture { 32 << 20 } else { 1 << 20 };
-    let output = exchange(cmd, body, Some(progress), max).await?;
-    image_output(&output, capture).map_err(Fault::Output)
+    let output = exchange(cmd, body, Some(progress), image_transfer_limit(export)).await?;
+    image_output(&output, export).map_err(Fault::Output)
 }
 
-fn image_output(output: &[u8], capture: bool) -> Result<ExecutionOutput> {
+fn image_output(output: &[u8], export: WorkspaceExport) -> Result<ExecutionOutput> {
+    let archived = export == WorkspaceExport::Archive;
     let mut archive = Vec::new();
     let mut report = None;
     for line in output.split(|&b| b == b'\n') {
@@ -389,7 +439,7 @@ fn image_output(output: &[u8], capture: bool) -> Result<ExecutionOutput> {
             ensure!(report.is_none(), "duplicate image result");
             report = Some(serde_json::from_slice(frame)?);
         } else if let Some(chunk) = line.strip_prefix(protocol::STATE.as_bytes()) {
-            ensure!(capture && report.is_none(), "unexpected checkpoint frame");
+            ensure!(archived && report.is_none(), "unexpected checkpoint frame");
             let chunk = chunk.trim_ascii_end();
             ensure!(!chunk.is_empty(), "empty checkpoint frame");
             archive.extend_from_slice(chunk);
@@ -397,7 +447,7 @@ fn image_output(output: &[u8], capture: bool) -> Result<ExecutionOutput> {
     }
     Ok(ExecutionOutput {
         report: report.context("missing image result")?,
-        checkpoint: capture
+        checkpoint: archived
             .then(|| crate::CheckpointArchive::decode(&archive))
             .transpose()?,
     })
@@ -407,7 +457,7 @@ async fn exchange(
     mut cmd: Command,
     body: Vec<u8>,
     progress: Option<Progress<'_>>,
-    max: usize,
+    limit: Bytes,
 ) -> Result<Vec<u8>, Fault> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -416,7 +466,7 @@ async fn exchange(
         .map_err(|e| Fault::Dispatch(e.into()))?;
     let mut stdin = child.stdin.take().expect("configured piped stdin");
     let mut stdout = child.stdout.take().expect("configured piped stdout");
-    let mut output = Capture::new(max, progress);
+    let mut output = Capture::new(limit, progress);
 
     tokio::try_join!(
         async move {
@@ -482,12 +532,12 @@ mod tests {
         let complete =
             frames.last() == Some(&result) && frames.iter().filter(|&&f| f == result).count() == 1;
         assert_eq!(
-            image_output(stream.as_bytes(), false).is_ok(),
+            image_output(stream.as_bytes(), WorkspaceExport::Discard).is_ok(),
             complete && len == 1,
             "{stream}"
         );
         assert_eq!(
-            image_output(stream.as_bytes(), true).is_ok(),
+            image_output(stream.as_bytes(), WorkspaceExport::Archive).is_ok(),
             complete && len > 1,
             "{stream}"
         );
@@ -497,7 +547,7 @@ mod tests {
     async fn progress_cannot_hide_a_truncated_transfer() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf 'PLAYLET_PROGRESS hello\\n'; printf '%080d' 1"]);
-        let result = exchange(command, vec![], Some(&|_| {}), 64).await;
+        let result = exchange(command, vec![], Some(&|_| {}), Bytes::new(64)).await;
         assert!(matches!(result, Err(Fault::Output(_))));
     }
 }

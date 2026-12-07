@@ -1,0 +1,519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Evan Hines <evan.hines.js@gmail.com>
+Date: Mon, 7 Dec 2026 13:37:41 -0500
+Subject: [PATCH] Let lifecycle extensions attach read-only guest shares
+
+An extension's guest init drop-ins can only carry what fits in the
+overlay, so an extension that boots a larger operator-owned payload has no
+way to deliver it without a sandbox bind mount. Bind mounts come from the
+sandbox spec, need enable_bind_mounts, and are mounted into the workload
+root, which is broader than an extension needs.
+
+Add LaunchPlan::guest_shares. Each GuestShare names an absolute host
+directory that the driver attaches read-only as virtiofs tag
+"osext-<name>". The driver validates shares after both extension hooks
+ran: libkrun only, unique valid names, an existing real directory, and the
+same per-VM virtiofs device limit as sandbox mounts. Shares are left out
+of the guest mount manifest, so only the extension's own drop-ins can
+mount them, before the workload starts.
+
+Sandbox mount source checks move into a shared helper with unchanged
+messages.
+
+Licensed under OpenShell's Apache-2.0 license.
+---
+ crates/openshell-driver-vm/src/driver.rs    | 284 +++++++++++++++++---
+ crates/openshell-driver-vm/src/lib.rs       |   6 +-
+ crates/openshell-driver-vm/src/lifecycle.rs |  50 +++-
+ 3 files changed, 304 insertions(+), 36 deletions(-)
+
+diff --git a/crates/openshell-driver-vm/src/driver.rs b/crates/openshell-driver-vm/src/driver.rs
+index 69a0f76..fc00262 100644
+--- a/crates/openshell-driver-vm/src/driver.rs
++++ b/crates/openshell-driver-vm/src/driver.rs
+@@ -15,8 +15,8 @@ use crate::gpu::{GpuInventory, allocate_vsock_cid};
+ use crate::isolation::VmBoundarySpec;
+ use crate::layer_applier::BootstrapExtractionBudget;
+ use crate::lifecycle::{
+-    BackendFeature, GuestInitDropin, LaunchAbortReason, LaunchPlan, LifecycleExtensionRegistry,
+-    RestoreContext, extension_state_dir,
++    BackendFeature, GuestInitDropin, GuestShare, LaunchAbortReason, LaunchPlan,
++    LifecycleExtensionRegistry, RestoreContext, extension_state_dir,
+ };
+ use crate::rootfs::{
+     clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
+@@ -2051,6 +2051,18 @@ impl VmDriver {
+             });
+         }
+ 
++        if let Err(err) = validate_guest_shares(&plan, driver_config.mounts.len()).await {
++            self.lifecycle_extensions
++                .after_launch_failed(
++                    &sandbox,
++                    &state_dir,
++                    LaunchAbortReason::BeforeLaunchHookFailed,
++                )
++                .await;
++            self.release_gpu(&sandbox.id);
++            return Err(err);
++        }
++
+         // The mount manifest is always written, even when empty, so an
+         // image-supplied manifest in the lowerdir can never drive guest mounts.
+         if let Err(err) = inject_guest_init_dropins(&overlay_disk, &plan.guest_init_dropins)
+@@ -2222,6 +2234,17 @@ impl VmDriver {
+                 "vm driver: sharing host directory with sandbox"
+             );
+         }
++        // Extension shares are attached read-only and left out of the mount
++        // manifest, so only the extension's own drop-ins can mount them.
++        for share in &plan.guest_shares {
++            command.arg("--vm-mount").arg(guest_share_mount_arg(share));
++            info!(
++                sandbox_id = %sandbox.id,
++                source = %share.source.display(),
++                tag = %share.tag(),
++                "vm driver: attaching read-only lifecycle extension share"
++            );
++        }
+ 
+         info!(
+             sandbox_id = %sandbox.id,
+@@ -3151,6 +3174,7 @@ impl VmDriver {
+                 gpu_bdf: None,
+                 vsock_cid: None,
+                 guest_init_dropins: Vec::new(),
++                guest_shares: Vec::new(),
+                 env: Vec::new(),
+             });
+         }
+@@ -3173,6 +3197,7 @@ impl VmDriver {
+             gpu_bdf,
+             vsock_cid: Some(vsock_cid),
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         })
+     }
+@@ -5616,6 +5641,11 @@ fn virtiofs_tag(index: usize) -> String {
+     format!("{VIRTIOFS_TAG_PREFIX}{index}")
+ }
+ 
++/// The launcher `--vm-mount` value for a lifecycle extension share.
++fn guest_share_mount_arg(share: &GuestShare) -> String {
++    format!("{}\t{}\tro", share.source.display(), share.tag())
++}
++
+ fn vm_mount_mode(read_only: bool) -> &'static str {
+     if read_only { "ro" } else { "rw" }
+ }
+@@ -5725,42 +5755,100 @@ fn validate_vm_driver_mounts(
+ #[allow(clippy::result_large_err)]
+ async fn validate_vm_mount_sources(mounts: &[VmMountConfig]) -> Result<(), Status> {
+     for mount in mounts {
+-        // libkrun opens the share root without following a final symlink.
+-        let metadata = match tokio::fs::symlink_metadata(mount.host_source()).await {
+-            Ok(metadata) => metadata,
+-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+-                return Err(Status::failed_precondition(format!(
+-                    "vm mount source path does not exist: {}",
+-                    mount.source
+-                )));
+-            }
+-            Err(err) => {
+-                return Err(Status::failed_precondition(format!(
+-                    "cannot access vm mount source {}: {err}",
+-                    mount.source
+-                )));
+-            }
+-        };
+-        if metadata.file_type().is_symlink() {
+-            return Err(Status::invalid_argument(format!(
+-                "vm mount source must be a real directory, not a symbolic link: {}",
+-                mount.source
++        validate_host_share_directory(mount.host_source(), &mount.source, "vm mount source")
++            .await?;
++    }
++    Ok(())
++}
++
++/// Check a directory libkrun will share. `host_source` is the path libkrun
++/// opens; `shown` is the path as it was configured.
++#[allow(clippy::result_large_err)]
++async fn validate_host_share_directory(
++    host_source: &str,
++    shown: &str,
++    field: &str,
++) -> Result<(), Status> {
++    // libkrun opens the share root without following a final symlink.
++    let metadata = match tokio::fs::symlink_metadata(host_source).await {
++        Ok(metadata) => metadata,
++        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
++            return Err(Status::failed_precondition(format!(
++                "{field} path does not exist: {shown}"
+             )));
+         }
+-        if !metadata.is_dir() {
+-            return Err(Status::invalid_argument(format!(
+-                "vm mount source must be a directory, not a file: {}",
+-                mount.source
++        Err(err) => {
++            return Err(Status::failed_precondition(format!(
++                "cannot access {field} {shown}: {err}"
+             )));
+         }
+-        // On macOS libkrun opens the share root during guest boot and panics
+-        // if it cannot, so an unreadable source must fail here instead.
+-        if let Err(err) = tokio::fs::read_dir(mount.host_source()).await {
++    };
++    if metadata.file_type().is_symlink() {
++        return Err(Status::invalid_argument(format!(
++            "{field} must be a real directory, not a symbolic link: {shown}"
++        )));
++    }
++    if !metadata.is_dir() {
++        return Err(Status::invalid_argument(format!(
++            "{field} must be a directory, not a file: {shown}"
++        )));
++    }
++    // On macOS libkrun opens the share root during guest boot and panics
++    // if it cannot, so an unreadable source must fail here instead.
++    if let Err(err) = tokio::fs::read_dir(host_source).await {
++        return Err(Status::failed_precondition(format!(
++            "cannot access {field} {shown}: {err}"
++        )));
++    }
++    Ok(())
++}
++
++/// Validate the read-only shares lifecycle extensions added to `plan`, after
++/// both extension hooks have run and the backend is final.
++#[allow(clippy::result_large_err)]
++async fn validate_guest_shares(plan: &LaunchPlan, sandbox_mounts: usize) -> Result<(), Status> {
++    if plan.guest_shares.is_empty() {
++        return Ok(());
++    }
++    if plan.backend == VmBackend::Qemu {
++        return Err(Status::failed_precondition(
++            "vm lifecycle extension guest shares require the libkrun backend",
++        ));
++    }
++    let devices = sandbox_mounts + plan.guest_shares.len();
++    if devices > VM_MAX_BIND_MOUNTS {
++        return Err(Status::failed_precondition(format!(
++            "vm sandboxes support at most {VM_MAX_BIND_MOUNTS} virtiofs shares, got {sandbox_mounts} \
++             sandbox mounts and {} lifecycle extension shares",
++            plan.guest_shares.len()
++        )));
++    }
++    let mut names = HashSet::new();
++    for share in &plan.guest_shares {
++        crate::lifecycle::validate_extension_name(&share.name).map_err(|err| {
++            Status::failed_precondition(format!("invalid vm guest share name: {err}"))
++        })?;
++        if !names.insert(share.name.as_str()) {
++            return Err(Status::failed_precondition(format!(
++                "duplicate vm guest share name '{}'",
++                share.name
++            )));
++        }
++        let source = share.source.to_str().ok_or_else(|| {
++            Status::failed_precondition(format!(
++                "vm guest share '{}' source must be valid UTF-8",
++                share.name
++            ))
++        })?;
++        driver_mounts::validate_absolute_mount_source(source, "vm guest share source")
++            .and_then(|()| validate_no_control_chars(source, "vm guest share source"))
++            .map_err(Status::failed_precondition)?;
++        if source != "/" && source.ends_with('/') {
+             return Err(Status::failed_precondition(format!(
+-                "cannot access vm mount source {}: {err}",
+-                mount.source
++                "vm guest share source must not end with '/': {source}"
+             )));
+         }
++        validate_host_share_directory(source, source, "vm guest share source").await?;
+     }
+     Ok(())
+ }
+@@ -13887,6 +13975,7 @@ while :; do sleep 0.05; done"#,
+             gpu_bdf: None,
+             vsock_cid: None,
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         };
+ 
+@@ -14014,6 +14103,7 @@ while :; do sleep 0.05; done"#,
+             gpu_bdf: None,
+             vsock_cid: None,
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         };
+         let err = extensions
+@@ -14033,6 +14123,7 @@ while :; do sleep 0.05; done"#,
+             gpu_bdf: None,
+             vsock_cid: Some(7),
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         };
+         extensions
+@@ -14061,6 +14152,7 @@ while :; do sleep 0.05; done"#,
+             gpu_bdf: None,
+             vsock_cid: Some(7),
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         };
+         let err = extensions
+@@ -15151,4 +15243,134 @@ while :; do sleep 0.05; done"#,
+             "osfs0\t/sandbox/a\tro\nosfs1\t/sandbox/b\trw\n"
+         );
+     }
++
++    fn guest_share_plan(backend: VmBackend, shares: Vec<GuestShare>) -> LaunchPlan {
++        LaunchPlan {
++            backend,
++            vcpus: 2,
++            mem_mib: 2048,
++            required_backends: Vec::new(),
++            required_backend_features: Vec::new(),
++            kernel_profile: None,
++            kernel_image: None,
++            gpu_bdf: None,
++            vsock_cid: None,
++            guest_init_dropins: Vec::new(),
++            guest_shares: shares,
++            env: Vec::new(),
++        }
++    }
++
++    #[tokio::test]
++    async fn guest_shares_accept_a_real_directory() {
++        let source = tempfile::tempdir().unwrap();
++        let share = GuestShare::new("assets", source.path());
++        validate_guest_shares(
++            &guest_share_plan(VmBackend::Libkrun, vec![share.clone()]),
++            0,
++        )
++        .await
++        .unwrap();
++        assert_eq!(share.tag(), "osext-assets");
++        assert_eq!(
++            guest_share_mount_arg(&share),
++            format!("{}\tosext-assets\tro", source.path().display())
++        );
++    }
++
++    #[tokio::test]
++    async fn guest_share_tags_cannot_collide_with_sandbox_mounts() {
++        assert!(!crate::lifecycle::GUEST_SHARE_TAG_PREFIX.starts_with(VIRTIOFS_TAG_PREFIX));
++        assert!(!VIRTIOFS_TAG_PREFIX.starts_with(crate::lifecycle::GUEST_SHARE_TAG_PREFIX));
++    }
++
++    #[tokio::test]
++    async fn guest_shares_require_libkrun() {
++        let source = tempfile::tempdir().unwrap();
++        let plan = guest_share_plan(
++            VmBackend::Qemu,
++            vec![GuestShare::new("assets", source.path())],
++        );
++        let err = validate_guest_shares(&plan, 0).await.unwrap_err();
++        assert_eq!(err.code(), Code::FailedPrecondition);
++        assert!(err.message().contains("libkrun"), "{}", err.message());
++    }
++
++    #[tokio::test]
++    async fn guest_shares_count_toward_the_virtiofs_device_limit() {
++        let source = tempfile::tempdir().unwrap();
++        let plan = guest_share_plan(
++            VmBackend::Libkrun,
++            vec![GuestShare::new("assets", source.path())],
++        );
++        validate_guest_shares(&plan, VM_MAX_BIND_MOUNTS - 1)
++            .await
++            .unwrap();
++        let err = validate_guest_shares(&plan, VM_MAX_BIND_MOUNTS)
++            .await
++            .unwrap_err();
++        assert!(err.message().contains("at most"), "{}", err.message());
++    }
++
++    #[tokio::test]
++    async fn guest_shares_reject_unsafe_names_and_duplicates() {
++        let source = tempfile::tempdir().unwrap();
++        for name in ["", "..", "a/b", "a\tb"] {
++            let plan = guest_share_plan(
++                VmBackend::Libkrun,
++                vec![GuestShare::new(name, source.path())],
++            );
++            let err = validate_guest_shares(&plan, 0).await.unwrap_err();
++            assert!(
++                err.message().contains("name"),
++                "{name:?}: {}",
++                err.message()
++            );
++        }
++        let plan = guest_share_plan(
++            VmBackend::Libkrun,
++            vec![
++                GuestShare::new("assets", source.path()),
++                GuestShare::new("assets", source.path()),
++            ],
++        );
++        let err = validate_guest_shares(&plan, 0).await.unwrap_err();
++        assert!(err.message().contains("duplicate"), "{}", err.message());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn guest_shares_reject_unsafe_sources() {
++        let parent = tempfile::tempdir().unwrap();
++        let real = parent.path().join("real");
++        let link = parent.path().join("link");
++        let file = parent.path().join("file");
++        fs::create_dir(&real).unwrap();
++        fs::write(&file, b"").unwrap();
++        std::os::unix::fs::symlink(&real, &link).unwrap();
++        for (source, expected) in [
++            (PathBuf::from("relative"), "absolute"),
++            (parent.path().join("missing"), "does not exist"),
++            (link.clone(), "symbolic link"),
++            (
++                PathBuf::from(format!("{}/", link.display())),
++                "must not end with",
++            ),
++            (file, "must be a directory"),
++            (
++                PathBuf::from(format!("{}\nx", real.display())),
++                "control characters",
++            ),
++        ] {
++            let plan =
++                guest_share_plan(VmBackend::Libkrun, vec![GuestShare::new("assets", &source)]);
++            let err = validate_guest_shares(&plan, 0).await.unwrap_err();
++            assert!(
++                err.message().contains(expected),
++                "{}: {}",
++                source.display(),
++                err.message()
++            );
++        }
++    }
+ }
+diff --git a/crates/openshell-driver-vm/src/lib.rs b/crates/openshell-driver-vm/src/lib.rs
+index 1913d56..23de659 100644
+--- a/crates/openshell-driver-vm/src/lib.rs
++++ b/crates/openshell-driver-vm/src/lib.rs
+@@ -40,9 +40,9 @@ pub mod settings;
+ pub use driver::{VmDriver, VmDriverConfig};
+ #[cfg(feature = "compute-driver")]
+ pub use lifecycle::{
+-    BackendFeature, ExtensionCapabilities, ExtensionDescriptor, GuestInitDropin, LaunchAbortReason,
+-    LaunchPlan, LifecycleError, LifecycleExtension, LifecycleExtensionRegistry, LifecycleResult,
+-    RestoreContext,
++    BackendFeature, ExtensionCapabilities, ExtensionDescriptor, GUEST_SHARE_TAG_PREFIX,
++    GuestInitDropin, GuestShare, LaunchAbortReason, LaunchPlan, LifecycleError, LifecycleExtension,
++    LifecycleExtensionRegistry, LifecycleResult, RestoreContext,
+ };
+ #[cfg(feature = "compute-driver")]
+ pub use runtime::{
+diff --git a/crates/openshell-driver-vm/src/lifecycle.rs b/crates/openshell-driver-vm/src/lifecycle.rs
+index f92082d..7882574 100644
+--- a/crates/openshell-driver-vm/src/lifecycle.rs
++++ b/crates/openshell-driver-vm/src/lifecycle.rs
+@@ -209,6 +209,48 @@ impl GuestInitDropin {
+     }
+ }
+ 
++/// Virtiofs tag prefix for [`GuestShare`]s. Sandbox `driver_config` mounts use
++/// a different prefix, so the two can never collide.
++pub const GUEST_SHARE_TAG_PREFIX: &str = "osext-";
++
++/// A read-only host directory an extension exposes to the guest as a virtiofs
++/// device.
++///
++/// The driver attaches the device but never mounts it: a share does not appear
++/// in the guest mount manifest, so the workload root only sees it if one of
++/// the extension's own [`GuestInitDropin`]s mounts it. Drop-ins run before the
++/// workload starts and can mount the device by its [`tag`](Self::tag), for
++/// example `mount -t virtiofs -o ro,nosuid,nodev osext-assets /run/assets`.
++///
++/// Shares are always read-only and come only from extension code compiled
++/// into the driver, so they do not depend on `enable_bind_mounts` and a
++/// sandbox spec cannot add or change one. `source` must be an absolute path to
++/// an existing directory that is not a symbolic link. `name` follows the same
++/// rules as an extension name, and must be unique within a launch plan. Shares
++/// count toward the same per-VM virtiofs device limit as sandbox mounts, and
++/// are supported only by the libkrun backend.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GuestShare {
++    pub name: String,
++    pub source: PathBuf,
++}
++
++impl GuestShare {
++    #[must_use]
++    pub fn new(name: impl Into<String>, source: impl Into<PathBuf>) -> Self {
++        Self {
++            name: name.into(),
++            source: source.into(),
++        }
++    }
++
++    /// The virtiofs tag the guest mounts this share by.
++    #[must_use]
++    pub fn tag(&self) -> String {
++        format!("{GUEST_SHARE_TAG_PREFIX}{}", self.name)
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct LaunchPlan {
+     pub backend: VmBackend,
+@@ -221,6 +263,7 @@ pub struct LaunchPlan {
+     pub gpu_bdf: Option<String>,
+     pub vsock_cid: Option<u32>,
+     pub guest_init_dropins: Vec<GuestInitDropin>,
++    pub guest_shares: Vec<GuestShare>,
+     pub env: Vec<String>,
+ }
+ 
+@@ -322,6 +365,7 @@ pub trait LifecycleExtension: std::fmt::Debug + Send + Sync {
+     /// - Set [`LaunchPlan::kernel_profile`] or
+     ///   [`LaunchPlan::kernel_image`].
+     /// - Append [`LaunchPlan::guest_init_dropins`] entries.
++    /// - Append read-only [`LaunchPlan::guest_shares`] for those drop-ins.
+     ///
+     /// At this point [`LaunchPlan::backend`] is the driver's tentative
+     /// choice and may still change during backend resolution. Do not perform
+@@ -346,7 +390,8 @@ pub trait LifecycleExtension: std::fmt::Debug + Send + Sync {
+     /// up filesystem state, or otherwise prepare the host.
+     ///
+     /// Implementations MAY append entries to [`LaunchPlan::env`] to
+-    /// inject additional guest environment variables, and MAY return an
++    /// inject additional guest environment variables, MAY append
++    /// [`LaunchPlan::guest_shares`], and MAY return an
+     /// error to abort the launch. Implementations MUST NOT change
+     /// [`LaunchPlan::backend`], [`LaunchPlan::required_backends`], or
+     /// [`LaunchPlan::required_backend_features`]; those changes are
+@@ -727,7 +772,7 @@ pub fn extension_state_dir(
+     Ok(sandbox_state_dir.join("extensions").join(extension_name))
+ }
+ 
+-fn validate_extension_name(name: &str) -> LifecycleResult<()> {
++pub(crate) fn validate_extension_name(name: &str) -> LifecycleResult<()> {
+     if name.is_empty() || name == "." || name == ".." {
+         return Err(LifecycleError::new(
+             "lifecycle extension name is empty or reserved",
+@@ -943,6 +988,7 @@ mod tests {
+             gpu_bdf: None,
+             vsock_cid: None,
+             guest_init_dropins: Vec::new(),
++            guest_shares: Vec::new(),
+             env: Vec::new(),
+         }
+     }

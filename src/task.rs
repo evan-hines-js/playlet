@@ -1,9 +1,19 @@
+use crate::Bytes;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(crate) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// The largest value of one named output, and of the image references a report echoes.
+pub(crate) const MAX_OUTPUT_VALUE: Bytes = Bytes::kib(64);
+const MAX_OUTPUTS: usize = 128;
+const MAX_OUTPUT_NAME: Bytes = Bytes::new(128);
+/// The largest structured result a service can return.
+pub(crate) const MAX_RESULT_DATA: Bytes = Bytes::mib(8);
+const MAX_FAILURE_MESSAGE: Bytes = Bytes::kib(4);
+/// The output key holding a text service's stdout.
+#[cfg(feature = "executor")]
+pub(crate) const TEXT_RESULT: &str = "result";
 
 pub type Outputs = BTreeMap<String, String>;
 
@@ -35,29 +45,32 @@ impl TryFrom<WireReport> for Report {
             WireReport::Success { outputs, data } => {
                 if let Some(data) = data {
                     ensure!(
-                        serde_json::to_vec(data)?.len() <= 8 << 20,
-                        "task result exceeds 8 MiB"
+                        serde_json::to_vec(data)?.len() <= MAX_RESULT_DATA.get(),
+                        "task result exceeds {MAX_RESULT_DATA}"
                     );
                 }
                 outputs
             }
             WireReport::Failure { message, outputs } => {
                 ensure!(
-                    !message.trim().is_empty() && message.len() <= 4096,
+                    !message.trim().is_empty() && message.len() <= MAX_FAILURE_MESSAGE.get(),
                     "invalid failure message"
                 );
                 outputs
             }
         };
-        ensure!(outputs.len() <= 128, "task report exceeds 128 outputs");
+        ensure!(
+            outputs.len() <= MAX_OUTPUTS,
+            "task report exceeds {MAX_OUTPUTS} outputs"
+        );
         for (key, value) in outputs {
             ensure!(
-                !key.is_empty() && key.len() <= 128,
+                !key.is_empty() && key.len() <= MAX_OUTPUT_NAME.get(),
                 "invalid task output name"
             );
             ensure!(
-                value.len() <= MAX_OUTPUT_BYTES,
-                "task output exceeds 64 KiB"
+                value.len() <= MAX_OUTPUT_VALUE.get(),
+                "task output exceeds {MAX_OUTPUT_VALUE}"
             );
         }
         Ok(Self(wire))

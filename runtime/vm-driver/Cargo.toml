@@ -1,0 +1,28 @@
+[package]
+name = "playlet-vm-driver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+description = "OpenShell VM driver with Playlet's private container engine"
+
+# Built from a staged tree (see ./stage), next to the patched OpenShell source.
+[workspace]
+
+[[bin]]
+name = "openshell-driver-vm"
+path = "src/main.rs"
+
+[dependencies]
+openshell-core = { path = "../openshell/crates/openshell-core", default-features = false }
+openshell-driver-vm = { path = "../openshell/crates/openshell-driver-vm", default-features = false, features = ["defaults-without-telemetry"] }
+sha2 = "0.10"
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }
+tonic = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

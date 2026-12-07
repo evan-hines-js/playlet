@@ -12,7 +12,7 @@ impl TryFrom<String> for PinnedImage {
 
     fn try_from(value: String) -> Result<Self> {
         ensure!(
-            value.len() <= crate::task::MAX_OUTPUT_BYTES,
+            value.len() <= crate::task::MAX_OUTPUT_VALUE.get(),
             "image reference exceeds report limit"
         );
         let reference = value
@@ -57,7 +57,7 @@ impl TryFrom<CommandSpec> for ImageCommand {
 
     fn try_from(spec: CommandSpec) -> Result<Self> {
         ensure!(
-            !spec.handle.is_empty() && spec.handle.len() <= crate::task::MAX_OUTPUT_BYTES,
+            !spec.handle.is_empty() && spec.handle.len() <= crate::task::MAX_OUTPUT_VALUE.get(),
             "invalid image registration handle"
         );
         ensure!(

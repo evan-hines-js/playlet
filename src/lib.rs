@@ -5,6 +5,8 @@ pub mod protocol;
 pub use protocol::CheckpointArchive;
 mod task;
 pub use task::{Outputs, Report};
+mod units;
+pub use units::{Bytes, UnixSeconds};
 
 #[cfg(feature = "executor")]
 mod attempt;
@@ -28,11 +30,7 @@ mod sandbox;
 mod supervisor;
 #[cfg(feature = "executor")]
 pub use executor::{ExecutionError, ExecutionOutput, Executor, Invocation, RunError, Workspace};
+pub use protocol::{WorkloadProgress, WorkspaceExport};
 
 #[cfg(feature = "executor")]
 pub use sandbox::ServiceSession;
-
-/// Work a host performs within the lifetime of a borrowed service session.
-#[cfg(feature = "executor")]
-pub type SessionWork<'a, T> =
-    std::pin::Pin<Box<dyn Future<Output = Result<T, RunError>> + Send + 'a>>;

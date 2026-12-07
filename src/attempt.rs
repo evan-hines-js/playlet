@@ -4,6 +4,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// OpenShell workspace names are short DNS labels joined by hyphens.
+const MAX_WORKSPACE_NAME: usize = 19;
+/// Every sandbox Playlet names carries this prefix and a random hex suffix.
+const SANDBOX_PREFIX: &str = "pl-";
+const SANDBOX_SUFFIX_LEN: usize = 16;
+
 /// The physical gateway and workspace authorized by the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TargetFields")]
@@ -43,7 +49,7 @@ impl GatewayTarget {
             "expected a gateway HTTP(S) endpoint without credentials, query or fragment"
         );
         ensure!(
-            workspace.len() <= 19
+            workspace.len() <= MAX_WORKSPACE_NAME
                 && workspace.split('-').all(|part| !part.is_empty()
                     && part
                         .bytes()
@@ -88,7 +94,10 @@ impl SandboxId {
         let id = uuid::Uuid::new_v4().simple().to_string();
         Self {
             target,
-            name: SandboxName(format!("pl-{}", &id[16..])),
+            name: SandboxName(format!(
+                "{SANDBOX_PREFIX}{}",
+                &id[id.len() - SANDBOX_SUFFIX_LEN..]
+            )),
         }
     }
 
@@ -109,8 +118,8 @@ impl TryFrom<String> for SandboxName {
 
     fn try_from(name: String) -> Result<Self> {
         ensure!(
-            name.strip_prefix("pl-")
-                .is_some_and(|suffix| suffix.len() == 16
+            name.strip_prefix(SANDBOX_PREFIX)
+                .is_some_and(|suffix| suffix.len() == SANDBOX_SUFFIX_LEN
                     && suffix
                         .bytes()
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))),
@@ -145,15 +154,20 @@ impl Attempt<'_> {
 
     /// Provision once, run individually bounded calls to the admitted service, then
     /// release the sandbox. The host chooses the next command after receiving its result.
-    pub async fn with_service<T: Send + 'static>(
+    ///
+    /// The session closes when `work` returns: a clone kept past that point cannot
+    /// dispatch, and a command still running makes the result unconfirmed.
+    pub async fn with_service<T, F>(
         self,
         service: &str,
         task_id: &str,
         progress: impl Fn(&str) + Send + Sync + 'static,
-        work: impl for<'s> FnOnce(&'s mut crate::ServiceSession) -> crate::SessionWork<'s, T>
-        + Send
-        + 'static,
-    ) -> Result<T, ExecutionError<T>> {
+        work: impl FnOnce(crate::ServiceSession) -> F + Send + 'static,
+    ) -> Result<T, ExecutionError<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, crate::RunError>> + Send + 'static,
+    {
         let launch = self
             .executor
             .admit(service, None)
@@ -165,13 +179,14 @@ impl Attempt<'_> {
                 launch,
                 progress,
                 |sandbox, _| async move {
-                    let crate::sandbox::Prepared::Service(mut session) = sandbox else {
+                    let crate::sandbox::Prepared::Service(sandbox) = sandbox else {
                         return Err(crate::RunError::Provision(anyhow::anyhow!(
                             "expected an admitted service"
                         )));
                     };
-                    let result = work(&mut session).await;
-                    if result.is_ok() && !session.available() {
+                    let session = crate::ServiceSession::open(*sandbox);
+                    let result = work(session.clone()).await;
+                    if !session.close() && result.is_ok() {
                         return Err(crate::RunError::Unconfirmed(anyhow::anyhow!(
                             "service command did not return a confirmed result"
                         )));
