@@ -9,7 +9,7 @@ fn launcher(envelope: Value) -> std::process::Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    write!(child.stdin.take().unwrap(), "{envelope}").unwrap();
+    writeln!(child.stdin.take().unwrap(), "{envelope}").unwrap();
     child
 }
 
@@ -102,8 +102,40 @@ fn trailing_input_is_refused_before_starting_a_child() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    write!(child.stdin.take().unwrap(), "{} true", input("echo ran")).unwrap();
+    writeln!(child.stdin.take().unwrap(), "{} true", input("echo ran")).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_complete_frame_runs_while_the_attachment_is_open() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_playlet-task"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut attachment = child.stdin.take().unwrap();
+    writeln!(attachment, "{}", input("echo complete")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(
+            BufReader::new(stdout)
+                .lines()
+                .collect::<Result<Vec<_>, _>>(),
+        );
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(attachment);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    reader.join().unwrap();
+    assert!(child.wait().unwrap().success());
+    let lines = result.unwrap().unwrap();
+    assert_eq!(
+        report(lines.last().unwrap())["outputs"]["stdout"],
+        "complete\n"
+    );
 }

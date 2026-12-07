@@ -106,7 +106,7 @@ impl Invocation<'_> {
                         progress: *progress,
                     },
                 }
-                .encode()
+                .encode_image_frame()
             }
         }
     }
