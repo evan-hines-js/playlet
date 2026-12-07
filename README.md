@@ -108,7 +108,7 @@ Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installat
 
 One invocation runs one admitted service. An agent such as Claude Code or OpenCode can be that service. The trusted host owns the conversation, task identity, retry decisions and durable workspace storage. Playlet owns admission, sandbox execution, bounded progress and output, the terminal report and the deletion request.
 
-The admission receipt contains the worker profile, rule decisions and their earliest expiry. Operator launch settings stay inside the evaluator.
+The serialized admission receipt contains the worker profile, rule decisions and their earliest expiry. Operator interfaces can call `Executor::policy_preview()` to display the profile labels, matching rule names and fields, and base OpenShell policy. The preview omits environment values, task arguments and driver configuration.
 
 Playlet computes an absolute UTC cutoff from the host timeout, invocation constraints and policy waiver expiry. Direct service images need GNU `/bin/date`, `/usr/bin/timeout`, `/bin/sleep` and `/bin/sh`. The sandbox keepalive uses that cutoff. The host also bounds each service command by the remaining lifetime and checks the supervisor host key against the fingerprint published by the gateway. The image launcher arms its own process-group watchdog before waiting for input, including in images without a shell. Host and worker clocks must be synchronized. Process-group deadlines cover cooperating workloads. A process that leaves the group or interferes with its watchdog requires an isolation-boundary deadline. OpenShell v0.1.11 does not provide a portable deadline for reclaiming every sandbox resource after loss of the gateway.
 
