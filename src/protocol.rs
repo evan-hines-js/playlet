@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 
 pub const MAX_ENVELOPE_BYTES: usize = 36 << 20;
 pub const MAX_CHECKPOINT_BYTES: usize = 20 << 20;
