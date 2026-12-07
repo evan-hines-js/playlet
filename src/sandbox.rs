@@ -1,5 +1,6 @@
 //! OpenShell is the only execution backend. Only the admitted profile can construct argv.
 use crate::RunError as Fault;
+use crate::capture::{Capture, Progress};
 use crate::{
     ExecutionOutput, Outputs, Report,
     policy::{DirectSource, Entrypoint, Launch, LaunchSource, OutputFormat},
@@ -11,10 +12,11 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 
@@ -45,16 +47,21 @@ fn bounded_command(cmd: &mut Command, deadline: Deadline) -> &mut Command {
 }
 
 impl OpenShell {
-    fn command(&self, operation: &str) -> Command {
+    pub(crate) fn cli(&self) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.kill_on_drop(true)
             .env_remove("OPENSHELL_GATEWAY")
             .env_remove("OPENSHELL_GATEWAY_INSECURE")
             .env("OPENSHELL_GATEWAY_ENDPOINT", self.target.endpoint())
             .env("OPENSHELL_WORKSPACE", self.target.workspace())
-            .args(["sandbox", operation])
             .stdin(Stdio::null())
             .stderr(Stdio::null());
+        cmd
+    }
+
+    fn command(&self, operation: &str) -> Command {
+        let mut cmd = self.cli();
+        cmd.args(["sandbox", operation]);
         cmd
     }
 
@@ -176,13 +183,15 @@ impl OpenShell {
                 "OpenShell create exited with {status}"
             )));
         }
-        Ok(Prepared::Service(ServiceSession {
-            gateway: self.clone(),
-            name: name.to_owned(),
-            entry: Some(launch.entry),
+        Ok(Prepared::Service(Box::new(ServiceSession {
+            supervisor: crate::supervisor::Supervisor::connect(self, name)
+                .await
+                .map_err(Fault::Provision)?,
+            entry: launch.entry,
+            commands: Mutex::new(CommandState::Open(0)),
             deadline,
             progress,
-        }))
+        })))
     }
 
     /// A successful CLI exit acknowledges that OpenShell owns deletion, including pending cleanup.
@@ -210,7 +219,7 @@ pub(crate) enum Prepared {
         capture: bool,
         staging: tempfile::TempDir,
     },
-    Service(ServiceSession),
+    Service(Box<ServiceSession>),
 }
 
 impl Prepared {
@@ -229,60 +238,107 @@ impl Prepared {
                 drop(staging);
                 output
             }
-            Self::Service(mut session) => session.dispatch(body, session.deadline).await,
+            Self::Service(session) => {
+                session
+                    .dispatch(body, session.deadline, std::future::pending())
+                    .await
+            }
         }
     }
 }
 
-/// A single admitted service in a live sandbox. Each call uses the same workspace
-/// and profile-owned entrypoint. An interrupted dispatch consumes the ability to dispatch again.
+/// A single admitted service in a live sandbox. Concurrent commands share its workspace,
+/// entrypoint and lifetime. Losing a command receipt closes the session to further dispatch.
 pub struct ServiceSession {
-    gateway: OpenShell,
-    name: String,
-    entry: Option<Entrypoint>,
+    supervisor: crate::supervisor::Supervisor,
+    entry: Entrypoint,
+    commands: Mutex<CommandState>,
     deadline: Deadline,
     progress: Observer,
 }
 
+enum CommandState {
+    Open(usize),
+    Unconfirmed,
+}
+
+// The receipt belongs to the dispatch future. Dropping the future after it starts
+// may leave a remote process running, even when another channel has a clean exit.
+struct PendingCommand<'a> {
+    commands: &'a Mutex<CommandState>,
+    confirmed: bool,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        let mut state = self.commands.lock().unwrap();
+        if let CommandState::Open(active) = &mut *state {
+            if self.confirmed {
+                *active -= 1;
+            } else {
+                *state = CommandState::Unconfirmed;
+            }
+        }
+    }
+}
+
 impl ServiceSession {
     pub(crate) fn available(&self) -> bool {
-        self.entry.is_some()
+        matches!(*self.commands.lock().unwrap(), CommandState::Open(0))
     }
 
     /// Run one command, bounded by both the supplied timeout and the sandbox lifetime.
     pub async fn execute(
-        &mut self,
+        &self,
         task_id: &str,
         input: &serde_json::Value,
         timeout: std::num::NonZeroU32,
+    ) -> Result<ExecutionOutput, Fault> {
+        self.execute_until(task_id, input, timeout, std::future::pending())
+            .await
+    }
+
+    /// Request termination when `cancel` resolves. Keep polling this call to receive
+    /// the supervisor's exit receipt. Dropping it leaves the outcome unconfirmed.
+    pub async fn execute_until(
+        &self,
+        task_id: &str,
+        input: &serde_json::Value,
+        timeout: std::num::NonZeroU32,
+        cancel: impl Future<Output = ()> + Send,
     ) -> Result<ExecutionOutput, Fault> {
         let body = crate::Invocation::Service(input)
             .encode(task_id)
             .map_err(Fault::Dispatch)?;
         let deadline = self.deadline.limit(timeout).map_err(Fault::Dispatch)?;
-        self.dispatch(body, deadline).await
+        self.dispatch(body, deadline, cancel).await
     }
 
     async fn dispatch(
-        &mut self,
+        &self,
         body: Vec<u8>,
         deadline: Deadline,
+        cancel: impl Future<Output = ()> + Send,
     ) -> Result<ExecutionOutput, Fault> {
-        let entry = self.entry.take().ok_or_else(|| {
-            Fault::Unconfirmed(anyhow::anyhow!(
-                "prior sandbox command has no confirmed outcome"
-            ))
-        })?;
-        let output =
-            tokio::time::timeout_at(deadline.host, self.run_command(&entry, body, deadline))
-                .await
-                .map_err(|_| {
-                    Fault::Unconfirmed(anyhow::anyhow!(
-                        "command deadline elapsed without a terminal reply"
-                    ))
-                })??;
-        self.entry = Some(entry);
-        Ok(output)
+        let mut pending = {
+            let mut state = self.commands.lock().unwrap();
+            let CommandState::Open(active) = &mut *state else {
+                return Err(Fault::Unconfirmed(anyhow::anyhow!(
+                    "prior sandbox command has no confirmed outcome"
+                )));
+            };
+            *active += 1;
+            PendingCommand {
+                commands: &self.commands,
+                confirmed: false,
+            }
+        };
+        let output = self.run_command(&self.entry, body, deadline, cancel).await;
+        pending.confirmed = matches!(
+            output,
+            Ok(_) | Err(Fault::CommandTimedOut | Fault::CommandCanceled)
+        );
+        output
     }
 
     async fn run_command(
@@ -290,25 +346,23 @@ impl ServiceSession {
         entry: &Entrypoint,
         body: Vec<u8>,
         deadline: Deadline,
+        cancel: impl Future<Output = ()> + Send,
     ) -> Result<ExecutionOutput, Fault> {
-        let mut cmd = self.gateway.command("exec");
-        cmd.args([
-            "--name",
-            &self.name,
-            "--no-login-shell",
-            "--no-tty",
-            "--timeout",
-            &deadline.seconds.to_string(),
-            "--",
-        ]);
-        bounded_command(&mut cmd, deadline)
-            .arg(&entry.program)
-            .args(&entry.args);
         let (notify, limit) = match entry.output {
             OutputFormat::Text => (None, 1 << 20),
             OutputFormat::Report => (Some(&*self.progress), 9 << 20),
         };
-        let bytes = exchange(cmd, body, notify, limit).await?;
+        let bytes = self
+            .supervisor
+            .execute(
+                entry,
+                body,
+                Capture::new(limit, notify),
+                deadline,
+                self.deadline,
+                cancel,
+            )
+            .await?;
         Ok(ExecutionOutput {
             report: result(entry.output, bytes).map_err(Fault::Output)?,
             checkpoint: None,
@@ -349,12 +403,11 @@ fn image_output(output: &[u8], capture: bool) -> Result<ExecutionOutput> {
     })
 }
 
-type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
 async fn exchange(
     mut cmd: Command,
     body: Vec<u8>,
     progress: Option<Progress<'_>>,
-    max: u64,
+    max: usize,
 ) -> Result<Vec<u8>, Fault> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -363,8 +416,7 @@ async fn exchange(
         .map_err(|e| Fault::Dispatch(e.into()))?;
     let mut stdin = child.stdin.take().expect("configured piped stdin");
     let mut stdout = child.stdout.take().expect("configured piped stdout");
-    let mut output = Vec::new();
-    let mut received = 0u64;
+    let mut output = Capture::new(max, progress);
 
     tokio::try_join!(
         async move {
@@ -376,31 +428,13 @@ async fn exchange(
             }
         },
         async {
-            let mut stream = BufReader::new((&mut stdout).take(max + 1));
+            let mut buffer = [0; 8192];
             loop {
-                let offset = output.len();
-                let count = stream.read_until(b'\n', &mut output).await?;
-                received += count as u64;
-                if count == 0 || received > max {
+                let count = stdout.read(&mut buffer).await?;
+                if count == 0 {
                     break;
                 }
-                if output[offset..].trim_ascii() == protocol::STARTED.as_bytes()
-                    && let Some(notify) = progress
-                {
-                    notify("Running image command");
-                    output.truncate(offset);
-                } else if let Some(payload) =
-                    output[offset..].strip_prefix(protocol::PROGRESS.as_bytes())
-                    && let Some(notify) = progress
-                    && let Ok(message) = std::str::from_utf8(payload.trim_ascii_end())
-                {
-                    notify(&format!("Workload progress {message}"));
-                    output.truncate(offset);
-                }
-            }
-            if received > max {
-                // Keep draining so that a full pipe cannot hide the terminal exit.
-                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                output.push(&buffer[..count]);
             }
             Ok(())
         }
@@ -416,12 +450,7 @@ async fn exchange(
             "OpenShell exec exited with {status}"
         )));
     }
-    if received > max {
-        return Err(Fault::Output(anyhow::anyhow!(
-            "sandbox output exceeded its transfer limit"
-        )));
-    }
-    Ok(output)
+    output.finish()
 }
 
 #[cfg(all(test, unix))]

@@ -30,6 +30,11 @@ pub enum ExecutionError<T = ExecutionOutput> {
 /// Failures possible after admission, before requesting deletion.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    /// The supervisor confirmed termination of this command on its own channel.
+    #[error("sandbox command timed out and its termination was confirmed")]
+    CommandTimedOut,
+    #[error("sandbox command canceled and its termination was confirmed")]
+    CommandCanceled,
     #[error("sandbox provisioning failed: {0:#}")]
     Provision(#[source] anyhow::Error),
     #[error("sandbox dispatch failed: {0:#}")]

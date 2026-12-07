@@ -11,6 +11,8 @@ mod attempt;
 #[cfg(feature = "executor")]
 pub use attempt::{Attempt, GatewayTarget, SandboxId};
 #[cfg(feature = "executor")]
+mod capture;
+#[cfg(feature = "executor")]
 pub mod constraints;
 #[cfg(feature = "executor")]
 mod deadline;
@@ -22,6 +24,8 @@ mod image;
 pub mod policy;
 #[cfg(feature = "executor")]
 mod sandbox;
+#[cfg(feature = "executor")]
+mod supervisor;
 #[cfg(feature = "executor")]
 pub use executor::{ExecutionError, ExecutionOutput, Executor, Invocation, RunError, Workspace};
 
