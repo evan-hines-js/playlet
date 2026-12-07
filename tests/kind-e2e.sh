@@ -115,6 +115,8 @@ for ((i=0; i<90; i++)); do
 done
 [[ -z $workloads && -z $resources ]] || { echo "Sandbox resources still present: $workloads $resources" >&2; exit 1; }
 
+cargo test --locked --test service_gateway -- --ignored
+
 # A different URL per request lets the origin corroborate the sandbox observation.
 kubectl -n openshell create deployment playlet-probe --image=busybox:1.37.0 -- \
     sh -ec 'mkdir -p /www/cgi-bin

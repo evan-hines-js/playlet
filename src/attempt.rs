@@ -143,6 +143,45 @@ impl Attempt<'_> {
         &self.id
     }
 
+    /// Provision once, run individually bounded calls to the admitted service, then
+    /// release the sandbox. The host chooses the next command after receiving its result.
+    pub async fn with_service<T: Send + 'static>(
+        self,
+        service: &str,
+        task_id: &str,
+        progress: impl Fn(&str) + Send + Sync + 'static,
+        work: impl for<'s> FnOnce(&'s mut crate::ServiceSession) -> crate::SessionWork<'s, T>
+        + Send
+        + 'static,
+    ) -> Result<T, ExecutionError<T>> {
+        let launch = self
+            .executor
+            .admit(service, None)
+            .map_err(ExecutionError::Refused)?;
+        self.executor
+            .with_sandbox(
+                self.id,
+                task_id,
+                launch,
+                progress,
+                |sandbox, _| async move {
+                    let crate::sandbox::Prepared::Service(mut session) = sandbox else {
+                        return Err(crate::RunError::Provision(anyhow::anyhow!(
+                            "expected an admitted service"
+                        )));
+                    };
+                    let result = work(&mut session).await;
+                    if result.is_ok() && !session.available() {
+                        return Err(crate::RunError::Unconfirmed(anyhow::anyhow!(
+                            "service command did not return a confirmed result"
+                        )));
+                    }
+                    result
+                },
+            )
+            .await
+    }
+
     pub async fn execute(
         self,
         service: &str,

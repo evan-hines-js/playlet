@@ -1,6 +1,6 @@
 # Playlet
 
-Playlet runs a finite task in an OpenShell sandbox. A trusted host selects a service from an operator-owned profile. The profile supplies the executable, image or template, policy and providers. The caller supplies a task ID and JSON input. Playlet checks admission on each invocation, emits lifecycle progress, returns a typed report and requests sandbox deletion.
+Playlet runs a finite task in an OpenShell sandbox. A trusted host selects a service from an operator-owned profile. The profile supplies the executable, image or template, policy and providers. The caller supplies a task ID and JSON input. Playlet admits the configured service before provisioning, emits lifecycle progress, returns a typed report and requests sandbox deletion.
 
 ## Run with libkrun
 
@@ -41,6 +41,21 @@ cargo run --locked -p playlet-example-app -- request-42 "Hello from my app"
 The app prints `Hello from my app` on stdout. Sandbox lifecycle events go to stderr. The [app manifest](examples/app/Cargo.toml) shows how to depend on the library by path. To consume the repository from another Rust project, run `cargo add playlet --git https://github.com/evan-hines-js/playlet.git` in that project.
 
 Reuse the executor across requests. A cancelled or timed-out request may already have produced external effects. Reconcile uncertain outcomes by task ID before retrying.
+
+When commands need a shared workspace, use `attempt.with_service`. The operator profile fixes the service and sandbox policy for that session. The host sends one input at a time and chooses the next call after inspecting the report. Each call takes a timeout bounded by the remaining sandbox lifetime.
+
+```rust
+let reports = executor.attempt().with_service("echo", "batch-42", |_| {}, |session| {
+    Box::pin(async move {
+        let timeout = std::num::NonZeroU32::new(5).unwrap();
+        let first = session.execute("first", &serde_json::json!("one"), timeout).await?;
+        let second = session.execute("second", &serde_json::json!("two"), timeout).await?;
+        Ok((first.report, second.report))
+    })
+}).await?;
+```
+
+If command dispatch loses its terminal reply, the session refuses subsequent calls. Returning from the callback, cancelling it, reaching the session deadline, or panicking triggers the same cleanup path. A different policy requires a new admission and sandbox.
 
 For recovery after a host restart, call `Executor::attempt()` and persist its `sandbox_id()` with the task ID before calling `Attempt::execute`. If the host loses the reply, it can deserialize the `SandboxId` and call `Executor::request_deletion` against the same gateway and workspace. The serialized handle includes both. The executor checks them before issuing a deletion request. A successful deletion request hands cleanup to OpenShell. The host still owns reconciliation of the workload’s external effects.
 

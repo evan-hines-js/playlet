@@ -494,3 +494,109 @@ async fn adding_an_empty_restriction_keeps_the_earliest_deadline() {
     assert!(matches!(run, Err(ExecutionError::Refused(_))));
     assert!(!dir.path().join("calls").exists());
 }
+
+#[tokio::test]
+async fn service_session_admits_once_and_reuses_the_workspace_between_commands() {
+    let (dir, executor) = fixture();
+    fs::write(
+        dir.path().join("exec.sh"),
+        "if test -f previous; then cat previous; else cat input; fi; cp input previous",
+    )
+    .unwrap();
+    let answer = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            |session| {
+                Box::pin(async move {
+                    let timeout = NonZeroU32::new(2).unwrap();
+                    let a = session.execute("first", &json!(1), timeout).await?;
+                    let b = session.execute("second", &json!(2), timeout).await?;
+                    Ok((
+                        a.report.outputs()["result"].clone(),
+                        b.report.outputs()["result"].clone(),
+                    ))
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.0, answer.1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer.1).unwrap()["task_id"],
+        "first"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\nexec\ndelete\n"
+    );
+}
+
+fn try_reusing_interrupted_session(
+    session: &mut playlet::ServiceSession,
+) -> playlet::SessionWork<'_, ()> {
+    Box::pin(async move {
+        let timeout = NonZeroU32::new(1).unwrap();
+        for id in ["first", "second"] {
+            assert!(matches!(
+                session.execute(id, &json!(id), timeout).await,
+                Err(RunError::Unconfirmed(_))
+            ));
+        }
+        // Swallowing the errors cannot turn this into a confirmed success.
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn interrupted_service_command_cannot_be_followed_by_another_dispatch() {
+    use tokio::time::{self, Duration};
+    let (dir, executor) = fixture();
+    fs::write(dir.path().join("exec.sh"), "exec sleep 30").unwrap();
+    let task = tokio::spawn(async move {
+        executor
+            .attempt()
+            .with_service("echo", "session", |_| {}, try_reusing_interrupted_session)
+            .await
+    });
+    wait_for_call(dir.path(), "exec").await;
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
+    time::resume();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ExecutionError::Run(RunError::Unconfirmed(_)))
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\nexec\ndelete\n"
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_session_host_still_releases_its_sandbox() {
+    let (dir, executor) = fixture();
+    let outcome: Result<(), _> = executor
+        .attempt()
+        .with_service(
+            "echo",
+            "session",
+            |_| {},
+            |_| {
+                Box::pin(async {
+                    panic!("host stopped");
+                })
+            },
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(ExecutionError::Run(RunError::Unconfirmed(_)))
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "create\ndelete\n"
+    );
+}
