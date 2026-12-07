@@ -1,12 +1,16 @@
 use crate::CheckpointArchive;
-use crate::{Attempt, Report, SandboxId, policy::Governance, sandbox::OpenShell};
+use crate::{
+    Attempt, Report, SandboxId,
+    policy::Governance,
+    sandbox::{Observer, OpenShell, Prepared},
+};
 use anyhow::{Result, ensure};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
 /// A refused task has not been dispatched. An unconfirmed outcome needs reconciliation before retry.
 #[derive(Debug, thiserror::Error)]
-pub enum ExecutionError {
+pub enum ExecutionError<T = ExecutionOutput> {
     #[error("task refused: {0:#}")]
     Refused(#[source] anyhow::Error),
     #[error(transparent)]
@@ -17,7 +21,7 @@ pub enum ExecutionError {
     Cleanup {
         task_id: String,
         sandbox: SandboxId,
-        outcome: Box<Result<ExecutionOutput, RunError>>,
+        outcome: Box<Result<T, RunError>>,
         #[source]
         source: anyhow::Error,
     },
@@ -76,7 +80,7 @@ pub enum Invocation<'a> {
 }
 
 impl Invocation<'_> {
-    fn encode(&self, task_id: &str) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self, task_id: &str) -> Result<Vec<u8>> {
         use crate::protocol::{Checkpoint, Envelope, ImageInput};
         let task_id = task_id.to_owned();
         match self {
@@ -177,13 +181,51 @@ impl Executor {
         invocation: Invocation<'_>,
         progress: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        let launch = self
-            .governance
-            .launch(&self.profile, service, &self.constraints, &invocation)
-            .map_err(ExecutionError::Refused)?;
         let body = invocation
             .encode(task_id)
             .map_err(ExecutionError::Refused)?;
+        let launch = self
+            .admit(
+                service,
+                match invocation {
+                    Invocation::Image {
+                        command, workspace, ..
+                    } => Some((&command.spec().image, workspace.capture)),
+                    Invocation::Service(_) => None,
+                },
+            )
+            .map_err(ExecutionError::Refused)?;
+        self.with_sandbox(
+            name,
+            task_id,
+            launch,
+            progress,
+            move |sandbox, observe| async move { sandbox.once(body, &*observe).await },
+        )
+        .await
+    }
+
+    pub(crate) fn admit(
+        &self,
+        service: &str,
+        registration: Option<(&crate::PinnedImage, bool)>,
+    ) -> Result<crate::policy::Launch> {
+        self.governance
+            .launch(&self.profile, service, &self.constraints, registration)
+    }
+
+    pub(crate) async fn with_sandbox<T, F>(
+        &self,
+        name: SandboxId,
+        task_id: &str,
+        launch: crate::policy::Launch,
+        progress: impl Fn(&str) + Send + Sync + 'static,
+        run: impl FnOnce(Prepared, Observer) -> F + Send + 'static,
+    ) -> Result<T, ExecutionError<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, RunError>> + Send + 'static,
+    {
         let expiry = self
             .constraints
             .expires_at
@@ -192,19 +234,31 @@ impl Executor {
             .min();
         let deadline = crate::deadline::Deadline::new(self.timeout, expiry)
             .map_err(ExecutionError::Refused)?;
-        let progress = observe(progress);
+        let progress: Observer = Arc::new(observe(progress));
         let task_id = task_id.to_owned();
         let gateway = self.gateway.clone();
         // The sandbox owner survives cancellation of the caller until it has requested deletion.
         let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let execution = gateway.execute(name.as_str(), launch, body, deadline, &progress);
+            let mut work = tokio::task::JoinSet::new();
+            let execution_gateway = gateway.clone();
+            let sandbox_name = name.as_str().to_owned();
+            let observer = progress.clone();
+            work.spawn(async move {
+                let sandbox = execution_gateway
+                    .prepare(&sandbox_name, launch, deadline, observer.clone())
+                    .await?;
+                run(sandbox, observer).await
+            });
             let outcome = tokio::select! {
                 _ = tx.closed() => Err(RunError::Unconfirmed(anyhow::anyhow!("caller cancelled"))),
-                result = tokio::time::timeout_at(deadline.host, execution) => result.unwrap_or_else(|_| {
-                    Err(RunError::Unconfirmed(anyhow::anyhow!("reached execution deadline")))
-                }),
+                _ = tokio::time::sleep_until(deadline.host) => Err(RunError::Unconfirmed(anyhow::anyhow!("reached execution deadline"))),
+                result = work.join_next() => match result {
+                    Some(Ok(result)) => result,
+                    _ => Err(RunError::Unconfirmed(anyhow::anyhow!("sandbox operation ended without an outcome"))),
+                },
             };
+            work.shutdown().await;
             progress("Releasing sandbox");
             let cleanup = gateway.request_deletion(&name).await;
             let outcome = outcome.map_err(|e| match e {

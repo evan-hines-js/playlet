@@ -24,3 +24,11 @@ pub mod policy;
 mod sandbox;
 #[cfg(feature = "executor")]
 pub use executor::{ExecutionError, ExecutionOutput, Executor, Invocation, RunError, Workspace};
+
+#[cfg(feature = "executor")]
+pub use sandbox::ServiceSession;
+
+/// Work a host performs within the lifetime of a borrowed service session.
+#[cfg(feature = "executor")]
+pub type SessionWork<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, RunError>> + Send + 'a>>;

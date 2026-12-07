@@ -469,17 +469,17 @@ impl Governance {
         profile: &str,
         service: &str,
         constraints: &crate::constraints::Constraints,
-        invocation: &crate::Invocation<'_>,
+        registration: Option<(&crate::PinnedImage, bool)>,
     ) -> Result<Launch> {
         let now = unix_seconds()?;
-        let admission = self.evaluate(profile, now, Some(invocation), constraints)?;
-        let mut launch = admission.into_launch(
-            service,
-            match invocation {
-                crate::Invocation::Service(_) => None,
-                crate::Invocation::Image { workspace, .. } => Some(workspace.capture),
-            },
+        let admission = self.evaluate(
+            profile,
+            now,
+            registration.map(|(image, _)| image),
+            constraints,
         )?;
+        let mut launch =
+            admission.into_launch(service, registration.map(|(_, capture)| capture))?;
         for (key, value) in &constraints.labels {
             ensure!(
                 valid_metadata_key(key) && !value.contains(['\0', '\n', '\r']),
@@ -529,7 +529,7 @@ impl Governance {
         &self,
         id: &str,
         now: i64,
-        invocation: Option<&crate::Invocation<'_>>,
+        image: Option<&crate::PinnedImage>,
         constraints: &crate::constraints::Constraints,
     ) -> Result<Evaluated> {
         let agent = self
@@ -538,14 +538,12 @@ impl Governance {
             .get(id)
             .context("worker has no centrally assigned profile")?;
         let mut sandbox = agent.sandbox.clone();
-        if let Some(crate::Invocation::Image { command, .. }) = invocation {
+        if let Some(image) = image {
             ensure!(
                 matches!(sandbox.source, Some(ImageSource::RegisteredImage)),
                 "profile does not accept registered images"
             );
-            sandbox.source = Some(ImageSource::Direct(DirectSource::Image(
-                command.spec().image.clone(),
-            )));
+            sandbox.source = Some(ImageSource::Direct(DirectSource::Image(image.clone())));
         }
         let mut spec = serde_json::to_value(sandbox)?;
         // These native settings can only remove capabilities. Other local checks
@@ -749,20 +747,11 @@ mod tests {
         let sandbox = &mut profile["workers"]["a"]["sandbox"];
         sandbox["source"] = json!("registered_image");
         sandbox["tasks"] = json!({"run":{"program":"/playlet-task"}});
-        let command =
-            serde_json::from_value(json!({"image":format!("app@sha256:{}", "a".repeat(64)),
-            "handle":"app","program":"/app/run","workdir":"/app"}))
-            .unwrap();
-        let invocation = crate::Invocation::Image {
-            command: &command,
-            variables: None,
-            workspace: Default::default(),
-            progress: false,
-        };
+        let image = crate::PinnedImage::try_from(format!("app@sha256:{}", "a".repeat(64))).unwrap();
         let launch = |profile: Value| {
             serde_json::from_value::<Governance>(profile)
                 .unwrap()
-                .launch("a", "run", &Default::default(), &invocation)
+                .launch("a", "run", &Default::default(), Some((&image, false)))
         };
         assert!(launch(profile.clone()).is_err());
         profile["policies"]["protected"]["requires"]["/policy/filesystem_policy"] =

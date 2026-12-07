@@ -2,7 +2,7 @@
 use crate::RunError as Fault;
 use crate::{
     ExecutionOutput, Outputs, Report,
-    policy::{DirectSource, Launch, LaunchSource, OutputFormat},
+    policy::{DirectSource, Entrypoint, Launch, LaunchSource, OutputFormat},
 };
 use crate::{deadline::Deadline, protocol};
 use anyhow::{Context, Result, ensure};
@@ -128,14 +128,13 @@ impl OpenShell {
         cmd
     }
 
-    pub async fn execute(
+    pub(crate) async fn prepare(
         &self,
         name: &str,
         launch: Launch,
-        body: Vec<u8>,
         deadline: Deadline,
-        progress: &(dyn Fn(&str) + Send + Sync),
-    ) -> Result<ExecutionOutput, Fault> {
+        progress: Observer,
+    ) -> Result<Prepared, Fault> {
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
         let policy = dir.path().join("policy.json");
         let bytes =
@@ -151,7 +150,11 @@ impl OpenShell {
                 let source = format!("--from={}", archive.display());
                 let create = self.create(name, &policy, &launch, deadline, &source);
                 progress("Starting sandbox");
-                return image_exchange(create, body, *capture, progress).await;
+                return Ok(Prepared::Image {
+                    command: Box::new(create),
+                    capture: *capture,
+                    staging: dir,
+                });
             }
             LaunchSource::Direct(source) => {
                 let flag = match source {
@@ -173,28 +176,13 @@ impl OpenShell {
                 "OpenShell create exited with {status}"
             )));
         }
-        let mut cmd = self.command("exec");
-        cmd.args([
-            "--name",
-            name,
-            "--no-login-shell",
-            "--no-tty",
-            "--timeout",
-            &deadline.seconds.to_string(),
-            "--",
-        ]);
-        bounded_command(&mut cmd, deadline)
-            .arg(&launch.entry.program)
-            .args(&launch.entry.args);
-        let (notify, limit) = match launch.entry.output {
-            OutputFormat::Text => (None, 1 << 20),
-            OutputFormat::Report => (Some(progress), 9 << 20),
-        };
-        let bytes = exchange(cmd, body, notify, limit).await?;
-        Ok(ExecutionOutput {
-            report: result(launch.entry.output, bytes).map_err(Fault::Output)?,
-            checkpoint: None,
-        })
+        Ok(Prepared::Service(ServiceSession {
+            gateway: self.clone(),
+            name: name.to_owned(),
+            entry: Some(launch.entry),
+            deadline,
+            progress,
+        }))
     }
 
     /// A successful CLI exit acknowledges that OpenShell owns deletion, including pending cleanup.
@@ -211,6 +199,120 @@ impl OpenShell {
             .context("run OpenShell delete")?;
         ensure!(status.success(), "OpenShell delete exited with {status}");
         Ok(())
+    }
+}
+
+pub(crate) type Observer = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) enum Prepared {
+    Image {
+        command: Box<Command>,
+        capture: bool,
+        staging: tempfile::TempDir,
+    },
+    Service(ServiceSession),
+}
+
+impl Prepared {
+    pub(crate) async fn once(
+        self,
+        body: Vec<u8>,
+        progress: Progress<'_>,
+    ) -> Result<ExecutionOutput, Fault> {
+        match self {
+            Self::Image {
+                command,
+                capture,
+                staging,
+            } => {
+                let output = image_exchange(*command, body, capture, progress).await;
+                drop(staging);
+                output
+            }
+            Self::Service(mut session) => session.dispatch(body, session.deadline).await,
+        }
+    }
+}
+
+/// A single admitted service in a live sandbox. Each call uses the same workspace
+/// and profile-owned entrypoint. An interrupted dispatch consumes the ability to dispatch again.
+pub struct ServiceSession {
+    gateway: OpenShell,
+    name: String,
+    entry: Option<Entrypoint>,
+    deadline: Deadline,
+    progress: Observer,
+}
+
+impl ServiceSession {
+    pub(crate) fn available(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    /// Run one command, bounded by both the supplied timeout and the sandbox lifetime.
+    pub async fn execute(
+        &mut self,
+        task_id: &str,
+        input: &serde_json::Value,
+        timeout: std::num::NonZeroU32,
+    ) -> Result<ExecutionOutput, Fault> {
+        let body = crate::Invocation::Service(input)
+            .encode(task_id)
+            .map_err(Fault::Dispatch)?;
+        let deadline = self.deadline.limit(timeout).map_err(Fault::Dispatch)?;
+        self.dispatch(body, deadline).await
+    }
+
+    async fn dispatch(
+        &mut self,
+        body: Vec<u8>,
+        deadline: Deadline,
+    ) -> Result<ExecutionOutput, Fault> {
+        let entry = self.entry.take().ok_or_else(|| {
+            Fault::Unconfirmed(anyhow::anyhow!(
+                "prior sandbox command has no confirmed outcome"
+            ))
+        })?;
+        let output =
+            tokio::time::timeout_at(deadline.host, self.run_command(&entry, body, deadline))
+                .await
+                .map_err(|_| {
+                    Fault::Unconfirmed(anyhow::anyhow!(
+                        "command deadline elapsed without a terminal reply"
+                    ))
+                })??;
+        self.entry = Some(entry);
+        Ok(output)
+    }
+
+    async fn run_command(
+        &self,
+        entry: &Entrypoint,
+        body: Vec<u8>,
+        deadline: Deadline,
+    ) -> Result<ExecutionOutput, Fault> {
+        let mut cmd = self.gateway.command("exec");
+        cmd.args([
+            "--name",
+            &self.name,
+            "--no-login-shell",
+            "--no-tty",
+            "--timeout",
+            &deadline.seconds.to_string(),
+            "--",
+        ]);
+        bounded_command(&mut cmd, deadline)
+            .arg(&entry.program)
+            .args(&entry.args);
+        let (notify, limit) = match entry.output {
+            OutputFormat::Text => (None, 1 << 20),
+            OutputFormat::Report => (Some(&*self.progress), 9 << 20),
+        };
+        let bytes = exchange(cmd, body, notify, limit).await?;
+        Ok(ExecutionOutput {
+            report: result(entry.output, bytes).map_err(Fault::Output)?,
+            checkpoint: None,
+        })
     }
 }
 

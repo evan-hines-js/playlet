@@ -17,6 +17,19 @@ impl Deadline {
         Self::at(now, monotonic, timeout, expires_at)
     }
 
+    pub(crate) fn limit(self, timeout: std::num::NonZeroU32) -> Result<Self> {
+        let requested = Self::new(timeout, None)?;
+        let now = Instant::now();
+        let host = self.host.min(requested.host);
+        let remaining = host.saturating_duration_since(now);
+        ensure!(!remaining.is_zero(), "sandbox lifetime expired");
+        Ok(Self {
+            unix_ms: self.unix_ms.min(requested.unix_ms),
+            host,
+            seconds: remaining.as_secs_f64().ceil() as u32,
+        })
+    }
+
     fn at(
         now: Duration,
         monotonic: Instant,
