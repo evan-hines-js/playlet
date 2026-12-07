@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Write};
 
 pub const MAX_ENVELOPE_BYTES: usize = 36 << 20;
 pub const MAX_CHECKPOINT_BYTES: usize = 20 << 20;
@@ -44,15 +44,27 @@ impl Write for EnvelopeBuffer {
     }
 }
 
-impl<T: serde::de::DeserializeOwned> Envelope<T> {
-    pub fn read(reader: impl Read) -> Result<Self> {
+// OpenShell keeps the main-process attachment open until the process exits.
+// Compact JSON escapes newlines in strings, so LF terminates one image invocation.
+const IMAGE_FRAME_END: u8 = b'\n';
+
+impl<C: Serialize, V: Serialize> Envelope<ImageInput<C, V>> {
+    pub fn encode_image_frame(&self) -> Result<Vec<u8>> {
+        let mut bytes = self.encode()?;
+        bytes.push(IMAGE_FRAME_END);
+        Ok(bytes)
+    }
+}
+
+impl Envelope<ImageInput> {
+    pub fn read_image_frame(reader: impl BufRead) -> Result<Self> {
         let mut bytes = Vec::new();
         reader
             .take(MAX_ENVELOPE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+            .read_until(IMAGE_FRAME_END, &mut bytes)?;
         ensure!(
-            bytes.len() <= MAX_ENVELOPE_BYTES,
-            "task envelope exceeds 36 MiB"
+            bytes.pop() == Some(IMAGE_FRAME_END),
+            "incomplete or oversized image task frame"
         );
         Ok(serde_json::from_slice(&bytes)?)
     }

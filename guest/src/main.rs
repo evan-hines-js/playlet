@@ -73,7 +73,7 @@ fn arm_deadline() -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     arm_deadline()?;
-    let mut envelope = Envelope::<ImageInput>::read(io::stdin().lock())?;
+    let mut envelope = Envelope::<ImageInput>::read_image_frame(io::stdin().lock())?;
     if let Some(archive) = envelope.checkpoint.as_mut().and_then(|c| c.archive.take()) {
         restore_checkpoint(Path::new("/tmp/playlet-restore.tgz"), &archive)?;
     }
