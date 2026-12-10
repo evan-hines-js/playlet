@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
     ChannelMsg, Sig, client,
-    keys::{HashAlg, PublicKey, ssh_key::Fingerprint},
+    keys::{HashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
 };
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{process::Child, time::timeout_at};
@@ -22,8 +22,18 @@ struct PinnedHost(Fingerprint);
 
 impl client::Handler for PinnedHost {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
-        Ok(key.fingerprint(HashAlg::Sha256) == self.0)
+    /// Only the pinned key itself: a certificate is refused even when it
+    /// carries the same key, since nothing here validates certificates.
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.fingerprint(HashAlg::Sha256) == self.0
+            }
+            PublicKeyOrCertificate::Certificate(_) => false,
+        })
     }
 }
 
