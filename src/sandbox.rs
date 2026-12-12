@@ -3,7 +3,9 @@ use crate::RunError as Fault;
 use crate::capture::{Capture, Progress};
 use crate::{
     Bytes, ExecutionOutput, Outputs, Report, WorkspaceExport,
-    policy::{CreateRetry, DirectSource, Entrypoint, Launch, LaunchSource, OutputFormat},
+    policy::{
+        CreateRetry, DirectSource, Entrypoint, Isolation, Launch, LaunchSource, OutputFormat,
+    },
     task::TEXT_RESULT,
 };
 use crate::{deadline::Deadline, protocol};
@@ -26,7 +28,7 @@ const ROOTFS_DIR: &str = "/usr/local/share/playlet";
 /// The policy and image archive a sandbox is created from, in its staging directory.
 const POLICY_FILE: &str = "policy.json";
 const IMAGE_ARCHIVE: &str = "workload.tar.gz";
-/// How long OpenShell has to acknowledge a deletion request.
+/// How long OpenShell has to answer a gateway info or deletion request.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stdout a service command may transfer, including progress records the host consumes.
@@ -160,6 +162,34 @@ impl OpenShell {
         cmd
     }
 
+    /// The isolation this gateway's compute driver provides. A gateway runs
+    /// every sandbox on its one driver.
+    async fn isolation(&self) -> Result<Isolation> {
+        let mut info = self.cli();
+        info.args(["gateway", "info", "--output", "json"])
+            .stdout(Stdio::piped());
+        let output = tokio::time::timeout(DELETE_TIMEOUT, info.output())
+            .await
+            .context("OpenShell gateway info timed out")?
+            .context("run OpenShell gateway info")?;
+        ensure!(
+            output.status.success(),
+            "OpenShell gateway info exited with {}",
+            output.status
+        );
+        let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let drivers = info["compute_drivers"]
+            .as_array()
+            .context("gateway info names no compute driver")?;
+        let [driver] = drivers.as_slice() else {
+            anyhow::bail!("gateway runs {} compute drivers, not one", drivers.len());
+        };
+        let name = driver["name"].as_str().unwrap_or_default();
+        Isolation::of_driver(name).with_context(|| {
+            format!("compute driver {name:?} provides no isolation Playlet admits")
+        })
+    }
+
     pub(crate) async fn prepare(
         &self,
         name: &str,
@@ -167,6 +197,13 @@ impl OpenShell {
         lifetime: Deadline,
         progress: Observer,
     ) -> Result<Prepared, Fault> {
+        let provided = self.isolation().await.map_err(Fault::Provision)?;
+        if provided != launch.settings.isolation {
+            return Err(Fault::Provision(anyhow::anyhow!(
+                "the profile requires {} isolation; this gateway provides {provided}",
+                launch.settings.isolation
+            )));
+        }
         let dir = tempfile::tempdir().map_err(|e| Fault::Provision(e.into()))?;
         let policy = dir.path().join(POLICY_FILE);
         let bytes =
