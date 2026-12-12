@@ -9,6 +9,8 @@ use std::{
 };
 
 mod container_engine;
+mod isolation;
+pub use isolation::Isolation;
 
 /// Where the host stages the bundled guest launcher in a registered image.
 pub(crate) const GUEST_LAUNCHER: &str = "/playlet-task";
@@ -65,6 +67,9 @@ pub(crate) struct Settings {
     pub gpu: Option<NonZeroU32>,
     pub driver_config: Option<Value>,
     pub approval_mode: Option<ApprovalMode>,
+    /// What separates the workload from its host: the gateway's compute
+    /// driver provides it, and Playlet refuses a gateway that provides another.
+    pub isolation: Isolation,
     /// The runner's private container engine the workload uses. Playlet
     /// supplies the environment and filesystem access it needs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +195,7 @@ pub struct Admission {
 #[derive(Debug, Serialize)]
 struct Receipt {
     profile: String,
+    isolation: Isolation,
     decisions: BTreeMap<String, Disposition>,
     expires_at: Option<UnixSeconds>,
 }
@@ -213,6 +219,11 @@ impl Admission {
 
     pub fn expires_at(&self) -> Option<UnixSeconds> {
         self.receipt.expires_at
+    }
+
+    /// The boundary the admitted profile runs in.
+    pub fn isolation(&self) -> Isolation {
+        self.receipt.isolation
     }
 
     pub fn disposition(&self, policy: &str) -> Option<Disposition> {
@@ -376,6 +387,7 @@ impl Sandbox {
                 "registered image services require the bundled launcher"
             );
         }
+        isolation::admits(self.settings.isolation, &self.source, &self.settings)?;
         if let Some(ImageSource::Direct(DirectSource::RootfsArchive(name))) = &self.source {
             ensure!(
                 !name.starts_with('.')
@@ -554,6 +566,7 @@ impl Governance {
             .collect();
         Ok(
             serde_json::json!({"profile": id, "labels": evaluated.labels,
+            "isolation": evaluated.sandbox.settings.isolation,
             "rules": rules, "policy": evaluated.sandbox.settings.policy}),
         )
     }
@@ -650,6 +663,7 @@ impl Governance {
         Ok(Evaluated {
             receipt: Receipt {
                 profile: id.to_owned(),
+                isolation: sandbox.settings.isolation,
                 decisions,
                 expires_at,
             },
@@ -1093,5 +1107,75 @@ mod tests {
             .additional
             .insert("/policy/network_policies".into(), json!({"external":{}}));
         assert!(admit(&g, "a", 1).is_err());
+    }
+
+    #[test]
+    fn a_policy_decides_where_container_isolation_runs() {
+        let mut spec = config();
+        let rule = spec.policies.get_mut("protected").unwrap();
+        rule.requires = [("/isolation".into(), json!("vm"))].into();
+        // A profile that names no isolation runs in a VM, which the rule admits.
+        let admitted = admit(&spec, "a", 1).unwrap();
+        assert_eq!(admitted.sandbox.settings.isolation, Isolation::Vm);
+        assert_eq!(admitted.receipt.isolation, Isolation::Vm);
+        let sandbox = &mut spec.workers.get_mut("a").unwrap().sandbox;
+        sandbox.settings.isolation = Isolation::Container;
+        let refused = admit(&spec, "a", 1).err().unwrap();
+        assert!(refused.to_string().contains("/isolation"), "{refused}");
+        // A worker the rule does not select may run in a container.
+        spec.workers.get_mut("a").unwrap().labels = [("env".into(), "dev".into())].into();
+        assert_eq!(
+            admit(&spec, "a", 1).unwrap().receipt.isolation,
+            Isolation::Container
+        );
+        // A rule may require container isolation as well, and a reviewed
+        // exception waives a vm requirement until it expires.
+        let mut spec = config();
+        spec.workers
+            .get_mut("a")
+            .unwrap()
+            .sandbox
+            .settings
+            .isolation = Isolation::Container;
+        let rule = spec.policies.get_mut("protected").unwrap();
+        rule.requires = [("/isolation".into(), json!("vm"))].into();
+        let approved_requirement = rule.clone();
+        spec.exceptions.push(Exception {
+            worker: "a".into(),
+            policy: "protected".into(),
+            approved_requirement,
+            reason: "no KVM in this pool yet".into(),
+            expires_at: UnixSeconds::new(10),
+        });
+        assert!(admit(&spec, "a", 9).is_ok());
+        assert!(admit(&spec, "a", 10).is_err());
+    }
+
+    #[test]
+    fn container_isolation_refuses_what_only_a_vm_can_launch() {
+        let base = serde_json::to_value(config()).unwrap();
+        for (field, value) in [
+            ("source", json!({"rootfs_archive": "agent-rootfs.tar.gz"})),
+            ("container_engine", json!("docker")),
+        ] {
+            for (isolation, valid) in [("vm", true), ("container", false)] {
+                let mut spec = base.clone();
+                let sandbox = spec.pointer_mut("/workers/a/sandbox").unwrap();
+                sandbox[field] = value.clone();
+                sandbox["isolation"] = json!(isolation);
+                assert_eq!(
+                    serde_json::from_value::<Governance>(spec).is_ok(),
+                    valid,
+                    "{field} in {isolation}"
+                );
+            }
+        }
+        // The wire names are the ones a policy compares with.
+        for isolation in [Isolation::Vm, Isolation::Container] {
+            assert_eq!(serde_json::to_value(isolation).unwrap(), isolation.as_str());
+        }
+        let mut spec = base;
+        spec["workers"]["a"]["sandbox"]["isolation"] = json!("process");
+        assert!(serde_json::from_value::<Governance>(spec).is_err());
     }
 }

@@ -247,7 +247,7 @@ fn admission_receipt_contains_only_public_evidence() {
     assert!(!format!("{receipt:?}").contains("private-marker"));
     assert_eq!(
         serde_json::to_value(receipt).unwrap(),
-        json!({"profile":"demo","decisions":{},"expires_at":null})
+        json!({"profile":"demo","isolation":"vm","decisions":{},"expires_at":null})
     );
 }
 
@@ -834,5 +834,73 @@ async fn a_session_kept_past_its_work_cannot_dispatch() {
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "create\nexec\ndelete\n"
+    );
+}
+
+/// The policy file and create argv a profile of `isolation` launches on a
+/// gateway whose compute driver is `driver`, or `None` when Playlet refuses
+/// that gateway before creating anything.
+async fn launch_on(isolation: &str, driver: &str) -> Option<(Vec<u8>, String)> {
+    let (dir, executor) = fixture_with(|spec| {
+        let sandbox = &mut spec["workers"]["demo"]["sandbox"];
+        sandbox["isolation"] = json!(isolation);
+        sandbox["policy"]["network_policies"] = json!({"model": {
+            "endpoints": [{"host": "api.example.com", "port": 443, "protocol": "rest",
+                "enforcement": "enforce",
+                "rules": [{"allow": {"method": "POST", "path": "/v1/chat"}}]}],
+            "binaries": [{"path": "/usr/local/bin/agent"}]}});
+    });
+    let root = dir.path();
+    fs::write(root.join("driver"), driver).unwrap();
+    let outcome = executor
+        .attempt()
+        .execute("echo", "t1", Invocation::Service(&json!({})), |_| {})
+        .await;
+    let created = fs::read_to_string(root.join("calls"))
+        .unwrap_or_default()
+        .contains("create");
+    assert_eq!(outcome.is_ok(), created, "{isolation} on {driver}");
+    if !created {
+        return None;
+    }
+    let name = fs::read_to_string(root.join("name")).unwrap();
+    // The sandbox's name and deadline and the policy's staging directory
+    // differ in every launch.
+    let argv = fs::read_to_string(root.join("create-argv"))
+        .unwrap()
+        .lines()
+        .map(|arg| match arg {
+            _ if arg == name.trim() => "NAME",
+            _ if arg.bytes().all(|b| b.is_ascii_digit()) => "DEADLINE",
+            _ if arg.ends_with("/policy.json") => "POLICY",
+            _ => arg,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((fs::read(root.join("policy.json")).unwrap(), argv))
+}
+
+#[tokio::test]
+async fn a_profile_runs_only_on_a_gateway_of_its_isolation_under_one_policy_and_command() {
+    let mut launched = Vec::new();
+    for isolation in ["vm", "container"] {
+        for driver in ["vm", "kubernetes", "docker", "podman", "extension"] {
+            let provides = playlet::policy::Isolation::of_driver(driver)
+                .is_some_and(|i| i.as_str() == isolation);
+            let launch = launch_on(isolation, driver).await;
+            assert_eq!(launch.is_some(), provides, "{isolation} on {driver}");
+            launched.extend(launch.map(|l| (isolation, l)));
+        }
+    }
+    // The isolation chooses the gateway, never the policy or the command.
+    assert_eq!(launched.len(), 4);
+    let first = &launched[0].1;
+    for (isolation, launch) in &launched {
+        assert_eq!(launch, first, "{isolation}");
+    }
+    let policy: Value = serde_json::from_slice(&first.0).unwrap();
+    assert_eq!(
+        policy["network_policies"]["model"]["binaries"],
+        json!([{"path": "/usr/local/bin/agent"}])
     );
 }

@@ -104,6 +104,20 @@ export PLAYLET_GUEST_LAUNCHER="$PWD/target/playlet-tools/playlet-task"
 
 Playlet finds `crane` on `PATH`. Set `PLAYLET_CRANE` to select another installation.
 
+## Choose the isolation
+
+A profile's `isolation` names the boundary between its sandboxes and their host: `vm` (the default) or `container`.
+
+```json
+{"sandbox": {"policy": {"version": 1}, "isolation": "container", "source": {"image": "registry.example/agent@sha256:..."}}}
+```
+
+The gateway's compute driver provides the boundary, one driver per gateway. `vm` needs the VM driver: each sandbox boots its own libkrun micro-VM with its own guest kernel, so the gateway host needs KVM (bare metal, or a VM with nested virtualization). `container` needs the Kubernetes, Docker or Podman driver: each sandbox runs as containers on the host's kernel. Before it creates a sandbox, Playlet asks the gateway for its driver (`openshell gateway info`) and refuses one that provides another isolation, or an extension driver.
+
+Both run the same OpenShell sandbox runtime inside the boundary, which applies the profile's Landlock filesystem rules and seccomp filters and brokers every socket, and the same supervisor, which authorizes each connection against the profile's network policy by endpoint, method, path and binary. The isolation chooses the gateway, never the policy or the `openshell sandbox create` arguments. What `container` gives up is the kernel: a kernel flaw reachable through the syscalls the workload may make reaches the host and its other containers, where in a VM it reaches only the guest.
+
+A rootfs archive source and the private container engine need the VM driver, so a `container` profile refuses them. A policy can require a boundary like any other field, for example `"requires": {"/isolation": "vm"}`.
+
 ## Run Docker inside a job
 
 A profile can give each sandbox its own Docker engine. Set `"container_engine": "docker"` in the profile's sandbox settings:

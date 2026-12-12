@@ -17,6 +17,11 @@ with os.fdopen(1, "wb", buffering=0) as out:
     while data := sock.recv(65536):
         out.write(data)'
 fi
+if test "$1" = gateway; then
+    test "$2" = info && test "$3" = --output && test "$4" = json
+    printf '{"compute_drivers":[{"name":"%s"}]}\n' "$(cat driver 2>/dev/null || echo vm)"
+    exit 0
+fi
 test "$1" = sandbox
 printf '%s %s %s\n' "$2" "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_WORKSPACE" >> targets
 case "$2" in
