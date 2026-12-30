@@ -14,7 +14,8 @@ trap 'rm -rf -- "$build"' EXIT
 "$here/stage" "$build"
 export OPENSHELL_VM_RUNTIME_COMPRESSED_DIR="$compressed"
 # The stock launcher reports this version; the driver must match it.
-export OPENSHELL_GIT_VERSION=0.1.11
+OPENSHELL_GIT_VERSION=$("$here/../openshell-release")
+export OPENSHELL_GIT_VERSION
 target=${PLAYLET_ENGINE_TARGET:-x86_64-unknown-linux-gnu}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build/target}"
 cd "$build/vm-driver"

@@ -55,7 +55,7 @@ come from the same OpenShell revision. Place operator-trusted `docker save`
 archives under `engine-inputs/images/`, including each repository tag the job
 uses. Place executables that the runner bind-mounts into job containers in
 `engine-inputs/job-tools/`. They appear in the daemon's read-only
-`/usr/local/bin`. Hackman's job-container runner expects `node20` and
+`/usr/local/bin`. The job-container runner expects `node20` and
 `node24`, matching its guest build. Its Docker conformance cases also need
 `alpine:3.20` and `nginx:alpine`.
 
@@ -68,4 +68,4 @@ Set `driver_dir = "/opt/playlet/driver"` in the gateway's
 pinned revision, and runs the driver crate's lint and tests. In a disposable
 job on a Docker-enabled runner, run `runtime/container-engine/smoke-test`. It
 checks a shell container, a local Dockerfile build and name-based HTTP access
-to an nginx service. Runner results are recorded in `HANDOFF.md`.
+to an nginx service.

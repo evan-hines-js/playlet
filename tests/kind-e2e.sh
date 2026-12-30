@@ -25,8 +25,8 @@ export DOCKER_HOST="unix://$engine/sock/docker.sock"
 echo "Running kind on Lima instance ${engine##*/}"
 
 upstream=runtime/openshell
-# Published image tag for the pinned submodule (shallow clones may lack tags).
-release=0.1.11
+git submodule update --init --depth 1 -- "$upstream"
+release=$(runtime/openshell-release)
 cli=${OPENSHELL_BIN:-openshell}
 for tool in "$cli" docker kind kubectl helm jq timeout; do
     command -v "$tool" >/dev/null || { echo "Missing check-kind prerequisite: $tool" >&2; exit 1; }
@@ -35,7 +35,6 @@ done
     echo "Use the OpenShell CLI from $release" >&2; exit 1;
 }
 timeout 15 docker info >/dev/null
-git submodule update --init --depth 1 -- "$upstream"
 cargo build --locked --example run
 
 work=$(mktemp -d)

@@ -10,6 +10,7 @@ exclude = ["/runtime", "/examples/app"]
 [workspace]
 resolver = "3"
 members = ["examples/app", "guest"]
+exclude = ["runtime"]
 
 [features]
 default = ["executor"]
@@ -21,7 +22,7 @@ anyhow = "1"
 oci-spec = { version = "0.10", default-features = false, features = ["distribution"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-openshell-policy-schema = { optional = true, git = "https://github.com/NVIDIA/OpenShell.git", rev = "2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2" }
+openshell-policy-schema = { optional = true, path = "runtime/openshell/crates/openshell-policy-schema" }
 russh = { version = "0.66", default-features = false, features = ["aws-lc-rs"], optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }

@@ -1166,7 +1166,6 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/OpenShell.git?rev=2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2#2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2"
 dependencies = [
  "miette",
  "noyalib",

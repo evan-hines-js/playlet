@@ -1,0 +1,9 @@
+#!/bin/sh
+# Print the OpenShell release the submodule is pinned to, as in 1.2.3. Its
+# source does not say: the tag on the pinned commit does.
+set -eu
+submodule=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/openshell
+commit=$(git -C "$submodule" rev-parse HEAD)
+git -C "$submodule" ls-remote --tags origin |
+    sed -nE "s#^${commit}[[:space:]]+refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)(\^\{\})?\$#\1#p" | grep . ||
+    { echo "no OpenShell release is at $commit" >&2; exit 1; }

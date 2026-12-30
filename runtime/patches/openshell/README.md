@@ -1,7 +1,6 @@
 # OpenShell VM driver: lifecycle extension support
 
-Baseline: the `runtime/openshell` submodule revision
-(`2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2`). The patches are licensed under
+Baseline: the `runtime/openshell` submodule. The patches are licensed under
 OpenShell's Apache-2.0 license and have not been submitted upstream. Both are
 generic. Nothing in them refers to Playlet.
 
@@ -50,6 +49,3 @@ calls `serve::dispatch()` and behaves as before.
   image tests fail identically on the unpatched baseline because `mke2fs` is
   not installed.
 - `clippy --all-targets -D warnings` is clean.
-
-Results from the Playlet runner are recorded in
-`runtime/container-engine/HANDOFF.md`.

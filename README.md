@@ -4,9 +4,9 @@ Playlet runs a finite task in an OpenShell sandbox. A trusted host selects a ser
 
 ## Run with libkrun
 
-Playlet includes the OpenShell VM driver as an optional Git submodule pinned to OpenShell v0.1.11. The driver boots each sandbox in a libkrun microVM. Use an existing OpenShell gateway or start the included development runtime on a Linux host with KVM or a Mac with Hypervisor.framework.
+Playlet includes the OpenShell VM driver from the OpenShell source in the `runtime/openshell` Git submodule, the one place its version is set. The driver boots each sandbox in a libkrun microVM. Use an existing OpenShell gateway or start the included development runtime on a Linux host with KVM or a Mac with Hypervisor.framework.
 
-With the OpenShell CLI, `mise`, and the upstream build prerequisites installed, run the following from the Playlet checkout. The first run fetches the submodule, stages libkrun and its guest kernel, builds the gateway and selects `playlet-vm` as the active CLI gateway. Leave that terminal running. [VM driver prerequisites](https://github.com/NVIDIA/OpenShell/blob/2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2/crates/openshell-driver-vm/README.md#prerequisites)
+With the OpenShell CLI, `mise`, and the upstream build prerequisites installed, run the following from the Playlet checkout. It fetches the submodule, stages libkrun and its guest kernel, builds the gateway and selects `playlet-vm` as the active CLI gateway. Leave that terminal running. [VM driver prerequisites](runtime/openshell/crates/openshell-driver-vm/README.md#prerequisites)
 
 ```sh
 make vm
@@ -20,7 +20,7 @@ OPENSHELL_GATEWAY=playlet-vm make check-vm
 
 ## Run a service
 
-Install the Rust toolchain in `rust-toolchain.toml` and configure the OpenShell CLI to reach your gateway. The example runs `/bin/cat` from a digest-pinned Ubuntu image with an empty network policy. Your gateway needs access to that image. To use an existing gateway template instead, set `source` to `{"template":"your-template"}` in `examples/echo.json`.
+Clone Playlet with `git clone --recurse-submodules`, install the Rust toolchain in `rust-toolchain.toml` and configure the OpenShell CLI to reach your gateway. The example runs `/bin/cat` from a digest-pinned Ubuntu image with an empty network policy. Your gateway needs access to that image. To use an existing gateway template instead, set `source` to `{"template":"your-template"}` in `examples/echo.json`.
 
 ```sh
 export OPENSHELL_GATEWAY_ENDPOINT=https://gateway.example.com
@@ -136,7 +136,7 @@ One invocation runs one admitted service. An agent such as Claude Code or OpenCo
 
 The serialized admission receipt contains the worker profile, rule decisions and their earliest expiry. Operator interfaces can call `Executor::policy_preview()` to display the profile labels, matching rule names and fields, and base OpenShell policy. The preview omits environment values, task arguments and driver configuration.
 
-Playlet computes an absolute UTC cutoff from the host timeout, invocation constraints and policy waiver expiry. Direct service images need GNU `/bin/date`, `/usr/bin/timeout`, `/bin/sleep` and `/bin/sh`. The sandbox keepalive uses that cutoff. The host also bounds each service command by the remaining lifetime and checks the supervisor host key against the fingerprint published by the gateway. The image launcher arms its own process-group watchdog before waiting for input, including in images without a shell. Host and worker clocks must be synchronized. Process-group deadlines cover cooperating workloads. A process that leaves the group or interferes with its watchdog requires an isolation-boundary deadline. OpenShell v0.1.11 does not provide a portable deadline for reclaiming every sandbox resource after loss of the gateway.
+Playlet computes an absolute UTC cutoff from the host timeout, invocation constraints and policy waiver expiry. Direct service images need GNU `/bin/date`, `/usr/bin/timeout`, `/bin/sleep` and `/bin/sh`. The sandbox keepalive uses that cutoff. The host also bounds each service command by the remaining lifetime and checks the supervisor host key against the fingerprint published by the gateway. The image launcher arms its own process-group watchdog before waiting for input, including in images without a shell. Host and worker clocks must be synchronized. Process-group deadlines cover cooperating workloads. A process that leaves the group or interferes with its watchdog requires an isolation-boundary deadline. OpenShell does not provide a portable deadline for reclaiming every sandbox resource after loss of the gateway.
 
 For Kubernetes deployments, set a maximum lifetime on the resource that owns the sandbox. The Agent Sandbox v1.0.3 controller used in the kind test supports an absolute `spec.shutdownTime` and `spec.shutdownPolicy: Delete`. An operator can set these during admission. A Pod's `activeDeadlineSeconds` independently bounds time on the node. A deadline on the calling workflow only bounds the caller. These deployment controls are configured outside the SDK. [Agent Sandbox v1.0.3 schema](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox.yaml) · [Kubernetes PodSpec](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#PodSpec)
 
@@ -154,6 +154,6 @@ Run `make check-kind` for the Kubernetes end-to-end test. It creates a disposabl
 
 The target prints `SKIP` when Lima is unavailable or has no running Docker instance. To configure one, run `limactl start --name=playlet-e2e --mount-none template:docker-rootful`. The test discovers the forwarded Docker socket. Set `PLAYLET_LIMA_INSTANCE` to choose a specific instance. The Linux guest needs Landlock ABI v3 or newer, which OpenShell requires even for best-effort filesystem policies.
 
-Install the host Docker CLI, kind, kubectl, Helm, jq, GNU `timeout`, and the OpenShell 0.1.11 CLI. Set `OPENSHELL_BIN` to select a CLI binary. The first run pulls public images and the controller manifest. The test removes its cluster and keeps the Lima instance running for reuse.
+Install the host Docker CLI, kind, kubectl, Helm, jq, GNU `timeout`, and the OpenShell CLI of the release `runtime/openshell-release` prints. Set `OPENSHELL_BIN` to select a CLI binary. The first run pulls public images and the controller manifest. The test removes its cluster and keeps the Lima instance running for reuse.
 
 Licensed under [Apache-2.0](LICENSE).
