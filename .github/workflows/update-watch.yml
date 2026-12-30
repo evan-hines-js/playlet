@@ -16,8 +16,11 @@ jobs:
       contents: read
       security-events: write
       pull-requests: write
-    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@2f3da144007cc5ee04006304435bee62648cbde6
+    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@efb65a49988e3bf8eac8a4cf92ec2cc0fb1ccdf1
     with:
+      # The driver builds against the patched OpenShell alone, which its own check stages.
+      untested: '["playlet-vm-driver"]'
+      checks: '["runtime/vm-driver/check"]'
       held: |
         {"https://github.com/NVIDIA/OpenShell.git": {
           "below": "0.1.13",

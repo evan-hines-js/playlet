@@ -4,7 +4,7 @@ Baseline: the `runtime/openshell` submodule. The patches are licensed under
 OpenShell's Apache-2.0 license and have not been submitted upstream. Both are
 generic. Nothing in them refers to Playlet.
 
-`runtime/vm-driver/stage` exports the baseline with `git archive`, applies the
+`runtime/vm-driver/stage` copies the checked-out baseline, applies the
 numbered patches in order, and places the Playlet VM driver crate beside the
 result. The submodule itself is never modified. A patch that no longer applies
 fails the stage, and `make check-vm-driver` runs it on every check.

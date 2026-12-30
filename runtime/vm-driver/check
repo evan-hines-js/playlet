@@ -1,0 +1,13 @@
+#!/bin/sh
+# Lint and test the Playlet VM driver against the staged, patched OpenShell.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/../../target}/vm-driver"
+case $CARGO_TARGET_DIR in /*) ;; *) CARGO_TARGET_DIR=$PWD/$CARGO_TARGET_DIR ;; esac
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+"$here/stage" "$stage"
+cd "$stage/vm-driver"
+cargo fmt -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked

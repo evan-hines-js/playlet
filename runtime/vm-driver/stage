@@ -1,16 +1,16 @@
 #!/bin/sh
-# Stage the OpenShell revision tracked by Playlet, plus runtime/patches/openshell,
+# Stage the checked-out OpenShell submodule, plus runtime/patches/openshell,
 # next to this crate under DIR. The submodule is never modified.
 set -eu
 [ "$#" = 1 ] || { echo "usage: stage DIR" >&2; exit 2; }
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 runtime=$here/..
-revision=$(git -C "$runtime" rev-parse HEAD:runtime/openshell)
+[ -f "$runtime/openshell/Cargo.toml" ] || { echo "the submodule is not checked out: git submodule update --init" >&2; exit 1; }
 mkdir -p -- "$1"
 dir=$(CDPATH='' cd -- "$1" && pwd)
 [ ! -e "$dir/openshell" ] && [ ! -e "$dir/vm-driver" ] || { echo "$dir is not empty" >&2; exit 1; }
 mkdir "$dir/openshell" "$dir/vm-driver"
-git -C "$runtime/openshell" archive "$revision" | tar -xf - -C "$dir/openshell"
+tar -cf - --exclude ./.git --exclude ./target -C "$runtime/openshell" . | tar -xf - -C "$dir/openshell"
 # A private repository keeps git apply from resolving paths against an
 # enclosing checkout.
 git -C "$dir/openshell" init -q
