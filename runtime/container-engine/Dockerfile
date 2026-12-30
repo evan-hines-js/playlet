@@ -6,6 +6,7 @@ RUN mkdir -p /sandbox /socket /run/playlet-engine/tmp /var/lib/docker /sys/fs/cg
 FROM docker AS tools
 RUN apk add --no-cache curl zstd
 WORKDIR /tools
+# releases: https://github.com/google/gvisor
 RUN curl -fsSLo gvisor.tar.zstd https://storage.googleapis.com/gvisor/releases/release/20261130.0/x86_64/gvisor.tar.zstd && \
     echo '8550a08e09926743e0973073ee0b15d2af3fb32e749dbf4b892c7cd76bdd9d5f57c43faffb602bd8e663c5c4004505c1e11281790fbbbe3fa00b5f34e4604aaf  gvisor.tar.zstd' | sha512sum -c - && \
     zstd -d gvisor.tar.zstd -o gvisor.tar && tar xf gvisor.tar && \
