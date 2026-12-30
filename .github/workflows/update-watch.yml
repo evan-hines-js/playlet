@@ -1,0 +1,28 @@
+# Once a day, one tested and reviewed pull request that brings every dependency
+# up to date: https://github.com/evan-hines-js/rust-pipeline#daily-dependency-updates
+# It runs on Brokkr. Where WATCH_POOL is not set, as on GitHub, it does nothing.
+name: Update watch
+on:
+  schedule:
+    - cron: "56 5 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  update:
+    if: vars.WATCH_POOL != ''
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      pull-requests: write
+    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@0a20144757c4d914fd0b53a983c67643921e22a9
+    with:
+      held: |
+        {"https://github.com/NVIDIA/OpenShell.git": {
+          "below": "0.1.13",
+          "why": "the VM driver moved to ai-openshell/desktop, which has no stable release yet"}}
+    secrets:
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
+      WATCH_WRITE_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
