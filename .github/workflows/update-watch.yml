@@ -16,7 +16,7 @@ jobs:
       contents: read
       security-events: write
       pull-requests: write
-    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@0a20144757c4d914fd0b53a983c67643921e22a9
+    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@11cbbd0490960ee3d883a19d0f4764cd1a8bf269
     with:
       held: |
         {"https://github.com/NVIDIA/OpenShell.git": {
