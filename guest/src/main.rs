@@ -73,10 +73,50 @@ fn arm_deadline() -> Result<()> {
         .name("deadline".into())
         .spawn(move || {
             std::thread::sleep(remaining.saturating_sub(start.elapsed()));
-            let _ = killpg(group, Signal::SIGKILL);
+            // Where signalling a group is allowed, this ends the launcher too.
+            if killpg(group, Signal::SIGKILL).is_err() {
+                kill_members(group);
+            }
             std::process::exit(DEADLINE_EXIT);
         })?;
     Ok(())
+}
+
+/// Kill every other process of `group` by its own pid: `OpenShell` refuses a
+/// workload any signal to a whole group. Looks again until none is left, since
+/// one may fork while the others are found.
+fn kill_members(group: nix::unistd::Pid) {
+    for _ in 0..100 {
+        let members: Vec<_> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .map(nix::unistd::Pid::from_raw)
+            .filter(|pid| *pid != group && running_in(*pid, group))
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        for pid in members {
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Whether `pid` is a live process of `group`, by /proc/PID/stat: after the
+/// command's name in parentheses, its state, its parent and its group.
+fn running_in(pid: nix::unistd::Pid, group: nix::unistd::Pid) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = fields.split_whitespace();
+    !matches!(fields.next(), None | Some("Z" | "X"))
+        && fields.nth(1) == Some(group.to_string().as_str())
 }
 
 #[tokio::main(flavor = "current_thread")]
