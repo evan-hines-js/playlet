@@ -25,10 +25,9 @@ pub fn start(root: &Path) {
         return;
     };
     let socket = UnixListener::bind(root.join("supervisor.sock")).unwrap();
-    let config = Arc::new(server::Config {
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys.push(key);
+    let config = Arc::new(config);
     let handler = Stub(root.to_owned());
     runtime.spawn(async move {
         let (socket, _) = socket.accept().await.unwrap();

@@ -16,7 +16,7 @@ jobs:
       contents: read
       security-events: write
       pull-requests: write
-    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@efb65a49988e3bf8eac8a4cf92ec2cc0fb1ccdf1
+    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@6bf7048cf256e1ec243f90f48d4bdc9c188ee848
     with:
       # The driver builds against the patched OpenShell alone, which its own check stages.
       untested: '["playlet-vm-driver"]'

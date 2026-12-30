@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 openshell-core = { path = "../openshell/crates/openshell-core", default-features = false }
 openshell-driver-vm = { path = "../openshell/crates/openshell-driver-vm", default-features = false, features = ["defaults-without-telemetry"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }
 tonic = "0.14"
 
