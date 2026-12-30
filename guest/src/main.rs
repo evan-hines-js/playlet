@@ -5,6 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -22,6 +23,9 @@ const CHECKPOINT_PATH: &str = "/tmp/playlet-checkpoint.tgz";
 const CHECKPOINT_CHUNK: usize = 1536;
 /// The exit status of a guest that reached its invocation deadline, as timeout(1) reports.
 const DEADLINE_EXIT: i32 = 124;
+/// Whether the deadline is reached, set before anything is killed: from then on
+/// the deadline alone ends the launcher, and the killed command has no result.
+static EXPIRED: AtomicBool = AtomicBool::new(false);
 
 fn save_checkpoint(path: &Path, mut output: impl Write) -> Result<()> {
     let file = OpenOptions::new()
@@ -73,6 +77,7 @@ fn arm_deadline() -> Result<()> {
         .name("deadline".into())
         .spawn(move || {
             std::thread::sleep(remaining.saturating_sub(start.elapsed()));
+            EXPIRED.store(true, Ordering::SeqCst);
             // Where signalling a group is allowed, this ends the launcher too.
             if killpg(group, Signal::SIGKILL).is_err() {
                 kill_members(group);
@@ -129,6 +134,9 @@ async fn main() -> Result<()> {
     let mut stdout = process::Capture::default();
     let mut stderr = process::Capture::default();
     let result = process::execute(&input, &mut stdout, &mut stderr).await;
+    while EXPIRED.load(Ordering::SeqCst) {
+        std::thread::park();
+    }
     let code = result.as_ref().ok().and_then(|s| s.code()).unwrap_or(-1);
     let command = input.task.spec();
     let outputs = Outputs::from([
