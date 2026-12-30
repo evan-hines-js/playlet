@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1
 ARG GATEWAY_IMAGE
-FROM docker:27.5.1-dind@sha256:aa3df78ecf320f5fafdce71c659f1629e96e9de0968305fe1de670e0ca9176ce AS docker
+FROM docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c AS docker
 FROM docker AS engine-root
 RUN mkdir -p /sandbox /socket /run/playlet-engine/tmp /var/lib/docker /sys/fs/cgroup
 FROM docker AS tools
 RUN apk add --no-cache curl zstd
 WORKDIR /tools
 # releases: https://github.com/google/gvisor
-RUN curl -fsSLo gvisor.tar.zstd https://storage.googleapis.com/gvisor/releases/release/20261130.0/x86_64/gvisor.tar.zstd && \
-    echo '8550a08e09926743e0973073ee0b15d2af3fb32e749dbf4b892c7cd76bdd9d5f57c43faffb602bd8e663c5c4004505c1e11281790fbbbe3fa00b5f34e4604aaf  gvisor.tar.zstd' | sha512sum -c - && \
+RUN curl -fsSLo gvisor.tar.zstd https://storage.googleapis.com/gvisor/releases/release/20261230.0/x86_64/gvisor.tar.zstd && \
+    echo '6f463958aa5e810876abd5e5d0bcf36e4dbfd3b9777e69c2680ce2d8e025ae90568612e07b5b901ad4fe1a72898c43023fc651ec1e050bde0bac2aefccaad9bf  gvisor.tar.zstd' | sha512sum -c - && \
     zstd -d gvisor.tar.zstd -o gvisor.tar && tar xf gvisor.tar && \
-    curl -fsSLo jq https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64 && \
-    echo '020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d  jq' | sha256sum -c - && chmod 755 jq
+    curl -fsSLo jq https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 && \
+    echo 'b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  jq' | sha256sum -c - && chmod 755 jq
 FROM ${GATEWAY_IMAGE}
 # The gateway starts the Playlet driver from driver_dir = "/opt/playlet/driver". It
 # launches each VM with the image's stock /usr/local/bin/openshell-driver-vm.
