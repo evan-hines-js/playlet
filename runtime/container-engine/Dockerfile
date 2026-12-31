@@ -7,8 +7,8 @@ FROM docker AS tools
 RUN apk add --no-cache curl zstd
 WORKDIR /tools
 # releases: https://github.com/google/gvisor
-RUN curl -fsSLo gvisor.tar.zstd https://storage.googleapis.com/gvisor/releases/release/20261230.0/x86_64/gvisor.tar.zstd && \
-    echo '6f463958aa5e810876abd5e5d0bcf36e4dbfd3b9777e69c2680ce2d8e025ae90568612e07b5b901ad4fe1a72898c43023fc651ec1e050bde0bac2aefccaad9bf  gvisor.tar.zstd' | sha512sum -c - && \
+RUN curl -fsSLo gvisor.tar.zstd https://storage.googleapis.com/gvisor/releases/release/20261231.0/x86_64/gvisor.tar.zstd && \
+    echo 'ea2c99d0312d741d870e62ce0d4fdaf2de23b473a32056da5d4e40023ce3bc29abbb4295eafd3e1142f5c6ca83e98724870e890998160ec33ea0274fec526eb2  gvisor.tar.zstd' | sha512sum -c - && \
     zstd -d gvisor.tar.zstd -o gvisor.tar && tar xf gvisor.tar && \
     curl -fsSLo jq https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 && \
     echo 'b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  jq' | sha256sum -c - && chmod 755 jq
